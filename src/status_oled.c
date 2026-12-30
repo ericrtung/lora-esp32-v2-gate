@@ -208,10 +208,11 @@ esp_err_t status_oled_show(const char *ssid, const char *ipv4, const char *radio
     snprintf(line, sizeof(line), "IP: %s", ipv4);
     draw_line(2, line);
     draw_line(3, radio);
-    snprintf(line, sizeof(line), "Key ID: %s", short_key);
+    snprintf(line, sizeof(line), "KeyID: %s", short_key);
     draw_line(4, line);
-    draw_line(6, name);
-    snprintf(line, sizeof(line), "Messages heard: %" PRIu32, heard);
+    snprintf(line, sizeof(line), "Name: %s", name);
+    draw_line(5, line);
+    snprintf(line, sizeof(line), "Messages: %" PRIu32, heard);
     draw_line(7, line);
     return esp_lcd_panel_draw_bitmap(panel, 0, 0, WIDTH, HEIGHT, pixels);
 }
