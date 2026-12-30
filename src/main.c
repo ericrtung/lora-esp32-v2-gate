@@ -2,7 +2,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "driver/gpio.h"
 #include "driver/uart.h"
+#include "esp_timer.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -42,6 +44,9 @@ static bool tls_ready;
 static SemaphoreHandle_t net_lock;
 static net_status_t net_status = {.ssid = "Not provisioned", .ip = "-"};
 static TaskHandle_t oled_task_handle;
+static esp_timer_handle_t message_led_timer;
+
+enum { PIN_PRG = 0, PIN_LED = 25, OLED_AWAKE_MS = 15000, MESSAGE_LED_MS = 200 };
 
 static void set_net_status(bool connected, const char *ssid, const char *ip)
 {
@@ -50,9 +55,6 @@ static void set_net_status(bool connected, const char *ssid, const char *ip)
     snprintf(net_status.ssid, sizeof(net_status.ssid), "%s", ssid);
     snprintf(net_status.ip, sizeof(net_status.ip), "%s", ip);
     xSemaphoreGive(net_lock);
-    if (oled_task_handle) {
-        xTaskNotifyGive(oled_task_handle);
-    }
 }
 
 static void get_net_status(net_status_t *out)
@@ -62,10 +64,30 @@ static void get_net_status(net_status_t *out)
     xSemaphoreGive(net_lock);
 }
 
+static void led_off(void *arg)
+{
+    (void)arg;
+    gpio_set_level(PIN_LED, 0);
+}
+
 static void heard_changed(void)
 {
+    gpio_set_level(PIN_LED, 1);
+    esp_timer_stop(message_led_timer);
+    esp_err_t err = esp_timer_start_once(message_led_timer, MESSAGE_LED_MS * 1000);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Starting message LED timer failed: %s", esp_err_to_name(err));
+        gpio_set_level(PIN_LED, 0);
+    }
+}
+
+static void IRAM_ATTR prg_pressed(void *arg)
+{
+    (void)arg;
+    BaseType_t higher_priority_task_woken = pdFALSE;
     if (oled_task_handle) {
-        xTaskNotifyGive(oled_task_handle);
+        vTaskNotifyGiveFromISR(oled_task_handle, &higher_priority_task_woken);
+        portYIELD_FROM_ISR(higher_priority_task_woken);
     }
 }
 
@@ -73,23 +95,50 @@ static void oled_task(void *arg)
 {
     const char *short_key = identity.fingerprint + sizeof(identity.fingerprint) - 5;
     for (;;) {
+        TickType_t awake_until = xTaskGetTickCount() + pdMS_TO_TICKS(OLED_AWAKE_MS);
         net_status_t net;
-        get_net_status(&net);
-        char name[MESH_NAME_MAX + 1];
-        mesh_get_name(name);
-        char radio[24];
-        if (mesh_radio_ready()) {
-            unsigned peers = mesh_active_peers();
-            snprintf(radio, sizeof(radio), "LoRa: %u peer%s", peers, peers == 1 ? "" : "s");
-        } else {
-            snprintf(radio, sizeof(radio), "LoRa: no radio");
+        char name[MESH_NAME_MAX + 1], radio[24];
+        for (;;) {
+            get_net_status(&net);
+            mesh_get_name(name);
+            if (mesh_radio_ready()) {
+                unsigned peers = mesh_active_peers();
+                snprintf(radio, sizeof(radio), "LoRa: %u peer%s", peers,
+                         peers == 1 ? "" : "s");
+            } else {
+                snprintf(radio, sizeof(radio), "LoRa: no radio");
+            }
+            esp_err_t err = status_oled_show(net.ssid, net.ip, radio, short_key, name,
+                                             mesh_heard());
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "OLED update failed: %s", esp_err_to_name(err));
+            }
+            TickType_t now = xTaskGetTickCount();
+            if ((int32_t)(now - awake_until) >= 0) {
+                break;
+            }
+            TickType_t refresh_wait = awake_until - now;
+            if (refresh_wait > pdMS_TO_TICKS(5000)) {
+                refresh_wait = pdMS_TO_TICKS(5000);
+            }
+            if (ulTaskNotifyTake(pdTRUE, refresh_wait)) {
+                awake_until = xTaskGetTickCount() + pdMS_TO_TICKS(OLED_AWAKE_MS);
+            }
         }
-        uint32_t heard = mesh_heard();
-        esp_err_t err = status_oled_show(net.ssid, net.ip, radio, short_key, name, heard);
+        esp_err_t err = status_oled_set_awake(false);
         if (err != ESP_OK) {
-            ESP_LOGE(TAG, "OLED update failed: %s", esp_err_to_name(err));
+            ESP_LOGE(TAG, "Putting OLED to sleep failed: %s", esp_err_to_name(err));
         }
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5000));
+        while (!ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5000))) {
+            esp_err_t blank_err = status_oled_set_awake(false);
+            if (blank_err != ESP_OK) {
+                ESP_LOGE(TAG, "Keeping OLED blank failed: %s", esp_err_to_name(blank_err));
+            }
+        }
+        err = status_oled_set_awake(true);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Waking OLED failed: %s", esp_err_to_name(err));
+        }
     }
 }
 
@@ -351,6 +400,19 @@ void app_main(void)
     const char *short_key = identity.fingerprint + sizeof(identity.fingerprint) - 5;
     net_lock = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(net_lock ? ESP_OK : ESP_ERR_NO_MEM);
+    esp_err_t gpio_err = gpio_install_isr_service(0);
+    ESP_ERROR_CHECK(gpio_err == ESP_OK || gpio_err == ESP_ERR_INVALID_STATE ? ESP_OK : gpio_err);
+    const gpio_config_t led_config = {
+        .pin_bit_mask = 1ULL << PIN_LED,
+        .mode = GPIO_MODE_OUTPUT,
+    };
+    ESP_ERROR_CHECK(gpio_config(&led_config));
+    ESP_ERROR_CHECK(gpio_set_level(PIN_LED, 0));
+    const esp_timer_create_args_t led_timer_config = {
+        .callback = led_off,
+        .name = "message-led",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&led_timer_config, &message_led_timer));
 
     esp_err_t oled_err = status_oled_init();
     if (oled_err != ESP_OK) {
@@ -367,6 +429,15 @@ void app_main(void)
     if (oled_err == ESP_OK) {
         ESP_ERROR_CHECK(xTaskCreate(oled_task, "oled", 3072, NULL, 3, &oled_task_handle) ==
                         pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+        const gpio_config_t prg_config = {
+            .pin_bit_mask = 1ULL << PIN_PRG,
+            .mode = GPIO_MODE_INPUT,
+            .pull_up_en = GPIO_PULLUP_ENABLE,
+            .intr_type = GPIO_INTR_ANYEDGE,
+        };
+        ESP_ERROR_CHECK(gpio_config(&prg_config));
+        esp_err_t err = gpio_isr_handler_add(PIN_PRG, prg_pressed, NULL);
+        ESP_ERROR_CHECK(err);
     }
     ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, 256, 0, 0, NULL, 0));
     ESP_ERROR_CHECK(xTaskCreate(console_task, "console", 6144, NULL, 4, NULL) == pdPASS ?
@@ -374,7 +445,7 @@ void app_main(void)
 
     if (!configured) {
         mbedtls_platform_zeroize(&config, sizeof(config));
-        set_net_status(false, "Not provisioned", "-");
+        set_net_status(false, "Offline", "-");
         return;
     }
 

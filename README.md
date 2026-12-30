@@ -16,7 +16,8 @@ messaging node with an HTTPS dashboard and a JSON API:
   `/api` and `/api/openapi.json`.
 - Shows WiFi SSID, IP address, LoRa status, battery percentage, device name, the
   last four hex digits of the signing key fingerprint and a messages-heard
-  counter on the OLED.
+  counter on the OLED. The OLED clears after 15 seconds; press `PRG` to redraw it.
+  Incoming LoRa messages flash the built-in LED without waking the display.
 
 ## Build and flash
 
@@ -107,10 +108,14 @@ and should be handled as untrusted data.
 ## Radio settings and compliance
 
 US 915 MHz band: 915.0 MHz, 500 kHz bandwidth, SF9, CR 4/5, sync word 0x12,
-14 dBm on PA_BOOST. Transmissions use listen-before-talk and are limited to a
-10% duty cycle. Every board must use the same settings (see `src/radio.h`).
-You are responsible for making sure your antenna, power and channel use comply
-with local regulations. Do not transmit without an antenna attached.
+14 dBm on PA_BOOST, with a 32-symbol preamble. Transmissions use CAD-based
+listen-before-talk and are limited to a 10% duty cycle. Receivers sleep between
+20 ms channel-activity checks. Every board should run the same firmware: older
+transmitters using an 8-symbol preamble may be missed by a duty-cycled receiver.
+The Wi-Fi station uses minimum modem sleep to preserve dashboard responsiveness.
+Radio settings are in `src/radio.h`. You are responsible for making sure your
+antenna, power and channel use comply with local regulations. Do not transmit
+without an antenna attached.
 
 ## Security notes and limitations
 

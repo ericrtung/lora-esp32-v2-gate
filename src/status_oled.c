@@ -12,8 +12,11 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_lcd_io_i2c.h"
+#include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_ssd1306.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 enum { WIDTH = 128, HEIGHT = 64, CELL = 6, COLS = WIDTH / CELL };
 enum {
@@ -23,6 +26,8 @@ enum {
     BATTERY_MAX_MV = 4200,
 };
 static const char *TAG = "status_oled";
+static i2c_master_bus_handle_t bus;
+static esp_lcd_panel_io_handle_t io;
 static esp_lcd_panel_handle_t panel;
 static adc_oneshot_unit_handle_t battery_adc;
 static adc_cali_handle_t battery_calibration;
@@ -77,6 +82,15 @@ static void draw_text(unsigned page, unsigned column, const char *text, size_t l
 static void draw_line(unsigned page, const char *text)
 {
     draw_text(page, 0, text, COLS);
+}
+
+static esp_err_t draw_frame(void)
+{
+    esp_err_t err = esp_lcd_panel_draw_bitmap(panel, 0, 0, WIDTH, HEIGHT, pixels);
+    if (err != ESP_OK && i2c_master_bus_reset(bus) == ESP_OK) {
+        err = esp_lcd_panel_draw_bitmap(panel, 0, 0, WIDTH, HEIGHT, pixels);
+    }
+    return err;
 }
 
 static void init_battery(void)
@@ -147,16 +161,8 @@ static int battery_percent(void)
     return (battery_mv - BATTERY_MIN_MV) * 100 / (BATTERY_MAX_MV - BATTERY_MIN_MV);
 }
 
-esp_err_t status_oled_init(void)
+static esp_err_t create_panel(void)
 {
-    const gpio_config_t power_config = {
-        .pin_bit_mask = 1ULL << GPIO_NUM_21,
-        .mode = GPIO_MODE_OUTPUT,
-    };
-    ESP_RETURN_ON_ERROR(gpio_config(&power_config), TAG, "Vext GPIO");
-    ESP_RETURN_ON_ERROR(gpio_set_level(GPIO_NUM_21, 0), TAG, "enable active-low Vext");
-
-    i2c_master_bus_handle_t bus;
     const i2c_master_bus_config_t bus_config = {
         .i2c_port = 0, .sda_io_num = 4, .scl_io_num = 15,
         .clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7,
@@ -164,9 +170,8 @@ esp_err_t status_oled_init(void)
     };
     ESP_RETURN_ON_ERROR(i2c_new_master_bus(&bus_config, &bus), TAG, "I2C bus");
 
-    esp_lcd_panel_io_handle_t io;
     const esp_lcd_panel_io_i2c_config_t io_config = {
-        .dev_addr = 0x3c, .scl_speed_hz = 400000, .transaction_timeout_ms = 100,
+        .dev_addr = 0x3c, .scl_speed_hz = 100000, .transaction_timeout_ms = 100,
         .control_phase_bytes = 1, .dc_bit_offset = 6, .lcd_cmd_bits = 8, .lcd_param_bits = 8,
     };
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(bus, &io_config, &io), TAG, "panel I/O");
@@ -178,9 +183,29 @@ esp_err_t status_oled_init(void)
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_ssd1306(io, &panel_config, &panel), TAG, "panel");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(panel), TAG, "panel reset");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel), TAG, "panel init");
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "panel display");
+    return esp_lcd_panel_disp_on_off(panel, true);
+}
+
+esp_err_t status_oled_init(void)
+{
+    const gpio_config_t power_config = {
+        .pin_bit_mask = 1ULL << GPIO_NUM_21,
+        .mode = GPIO_MODE_OUTPUT,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&power_config), TAG, "Vext GPIO");
+    ESP_RETURN_ON_ERROR(gpio_set_level(GPIO_NUM_21, 0), TAG, "enable active-low Vext");
+    ESP_RETURN_ON_ERROR(create_panel(), TAG, "panel setup");
     init_battery();
     return ESP_OK;
+}
+
+esp_err_t status_oled_set_awake(bool awake)
+{
+    if (awake) {
+        return ESP_OK;
+    }
+    memset(pixels, 0, sizeof(pixels));
+    return draw_frame();
 }
 
 esp_err_t status_oled_show(const char *ssid, const char *ipv4, const char *radio,
@@ -213,6 +238,6 @@ esp_err_t status_oled_show(const char *ssid, const char *ipv4, const char *radio
     snprintf(line, sizeof(line), "Name: %s", name);
     draw_line(5, line);
     snprintf(line, sizeof(line), "Messages: %" PRIu32, heard);
-    draw_line(7, line);
-    return esp_lcd_panel_draw_bitmap(panel, 0, 0, WIDTH, HEIGHT, pixels);
+    draw_line(6, line);
+    return draw_frame();
 }

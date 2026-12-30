@@ -31,13 +31,17 @@ enum {
 
 enum {
     MODE_LORA = 0x80, MODE_SLEEP = 0x00, MODE_STANDBY = 0x01, MODE_TX = 0x03,
-    MODE_RX_CONTINUOUS = 0x05,
-    IRQ_TX_DONE = 0x08, IRQ_CRC_ERROR = 0x20, IRQ_RX_DONE = 0x40,
+    MODE_RX_SINGLE = 0x06, MODE_CAD = 0x07,
+    IRQ_CAD_DETECTED = 0x01, IRQ_CAD_DONE = 0x04, IRQ_TX_DONE = 0x08,
+    IRQ_CRC_ERROR = 0x20, IRQ_RX_DONE = 0x40, IRQ_RX_TIMEOUT = 0x80,
 };
 
 // Airtime budget: at most 10% duty over time, with bursts up to 6 seconds.
 #define AIRTIME_BUCKET_MS 6000
 #define TX_GAP_MS 50
+#define CAD_PERIOD_MS 20
+#define RX_TIMEOUT_MS 1000
+#define PREAMBLE_SYMBOLS 32
 
 typedef struct {
     uint8_t len;
@@ -98,7 +102,7 @@ uint32_t radio_airtime_ms(size_t len)
     if (numerator > 0) {
         payload_symbols += ((numerator + 4 * sf - 1) / (4 * sf)) * (cr + 4);
     }
-    return (uint32_t)((8 + 4.25 + payload_symbols) * symbol_ms + 1);
+    return (uint32_t)((PREAMBLE_SYMBOLS + 4.25 + payload_symbols) * symbol_ms + 1);
 }
 
 static void IRAM_ATTR dio0_isr(void *arg)
@@ -108,11 +112,35 @@ static void IRAM_ATTR dio0_isr(void *arg)
     portYIELD_FROM_ISR(woken);
 }
 
-static void start_rx(void)
+static void start_rx_single(void)
 {
     write_reg(REG_DIO_MAPPING1, 0x00);
     write_reg(REG_IRQ_FLAGS, 0xff);
-    write_reg(REG_OP_MODE, MODE_LORA | MODE_RX_CONTINUOUS);
+    write_reg(REG_OP_MODE, MODE_LORA | MODE_RX_SINGLE);
+}
+
+static void start_cad(void)
+{
+    write_reg(REG_OP_MODE, MODE_LORA | MODE_STANDBY);
+    write_reg(REG_DIO_MAPPING1, 0x80);
+    write_reg(REG_IRQ_FLAGS, 0xff);
+    ulTaskNotifyTake(pdTRUE, 0);
+    write_reg(REG_OP_MODE, MODE_LORA | MODE_CAD);
+}
+
+static void sleep_radio(void)
+{
+    write_reg(REG_OP_MODE, MODE_LORA | MODE_SLEEP);
+}
+
+static void wait_for_next_cad(int64_t cycle_start)
+{
+    int elapsed_ms = (esp_timer_get_time() - cycle_start) / 1000;
+    int remaining_ms = CAD_PERIOD_MS - elapsed_ms;
+    if (remaining_ms > 0) {
+        TickType_t ticks = pdMS_TO_TICKS(remaining_ms + portTICK_PERIOD_MS - 1);
+        ulTaskNotifyTake(pdTRUE, ticks);
+    }
 }
 
 static void receive_packet(void)
@@ -147,18 +175,12 @@ static void receive_packet(void)
     on_rx(packet, len, rssi, snr);
 }
 
-// The channel is busy if the modem reports a detected preamble, sync or header.
-static bool channel_busy(void)
-{
-    return read_reg(REG_MODEM_STAT) & 0x0b;
-}
-
 static bool transmit(const tx_item_t *item)
 {
     write_reg(REG_OP_MODE, MODE_LORA | MODE_STANDBY);
     write_reg(REG_FIFO_ADDR_PTR, 0);
     if (burst(REG_FIFO | 0x80, item->data, NULL, item->len) != ESP_OK) {
-        start_rx();
+        sleep_radio();
         return false;
     }
     write_reg(REG_PAYLOAD_LENGTH, item->len);
@@ -173,7 +195,7 @@ static bool transmit(const tx_item_t *item)
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
         done = read_reg(REG_IRQ_FLAGS) & IRQ_TX_DONE;
     }
-    start_rx();
+    sleep_radio();
     return done;
 }
 
@@ -184,12 +206,34 @@ static void radio_task(void *arg)
     int64_t next_tx = 0;
     tx_item_t item;
     bool have_item = false;
-    unsigned busy_tries = 0;
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(have_item ? 10 : 50));
-        if (gpio_get_level(PIN_DIO0)) {
-            receive_packet();
+        int64_t cycle_start = esp_timer_get_time();
+        start_cad();
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
+        uint8_t flags = read_reg(REG_IRQ_FLAGS);
+        if (flags & IRQ_CAD_DONE) {
+            write_reg(REG_IRQ_FLAGS, IRQ_CAD_DONE | IRQ_CAD_DETECTED);
+            if (flags & IRQ_CAD_DETECTED) {
+                start_rx_single();
+                TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(RX_TIMEOUT_MS);
+                while (xTaskGetTickCount() < deadline) {
+                    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+                    flags = read_reg(REG_IRQ_FLAGS);
+                    if (flags & IRQ_RX_DONE) {
+                        receive_packet();
+                        break;
+                    }
+                    if (flags & IRQ_RX_TIMEOUT) {
+                        write_reg(REG_IRQ_FLAGS, IRQ_RX_TIMEOUT);
+                        break;
+                    }
+                }
+                sleep_radio();
+                wait_for_next_cad(cycle_start);
+                continue;
+            }
         }
+        sleep_radio();
         int64_t now = esp_timer_get_time();
         bucket += (now - last) / 1000.0 * 0.1;
         if (bucket > AIRTIME_BUCKET_MS) {
@@ -198,18 +242,14 @@ static void radio_task(void *arg)
         last = now;
         if (!have_item) {
             have_item = xQueueReceive(tx_queue, &item, 0) == pdTRUE;
-            busy_tries = 0;
         }
         if (!have_item || now < next_tx) {
+            wait_for_next_cad(cycle_start);
             continue;
         }
         uint32_t airtime = radio_airtime_ms(item.len);
         if (bucket < airtime) {
-            continue;
-        }
-        if (channel_busy() && busy_tries < 20) {
-            ++busy_tries;
-            next_tx = now + (50 + esp_random() % 200) * 1000LL;
+            wait_for_next_cad(cycle_start);
             continue;
         }
         bool sent = transmit(&item);
@@ -228,6 +268,7 @@ static void radio_task(void *arg)
             ESP_LOGW(TAG, "TX timeout");
         }
         on_tx(item.cookie, sent);
+        wait_for_next_cad(cycle_start);
     }
 }
 
@@ -261,15 +302,14 @@ static esp_err_t configure(void)
     // AGC on; low data rate optimisation not needed at 1 ms symbols.
     write_reg(REG_MODEM_CONFIG3, 0x04);
     write_reg(REG_PREAMBLE_MSB, 0);
-    write_reg(REG_PREAMBLE_LSB, 8);
+    write_reg(REG_PREAMBLE_LSB, PREAMBLE_SYMBOLS);
     write_reg(REG_SYNC_WORD, 0x12);
     write_reg(REG_MAX_PAYLOAD, 0xff);
     // PA_BOOST output: Pout = 2 + OutputPower dBm (up to 17 dBm without PA_DAC boost).
     write_reg(REG_PA_DAC, 0x84);
     write_reg(REG_OCP, 0x20 | 11);
     write_reg(REG_PA_CONFIG, 0x80 | 0x70 | (RADIO_TX_POWER_DBM - 2));
-    write_reg(REG_OP_MODE, MODE_LORA | MODE_STANDBY);
-    start_rx();
+    sleep_radio();
     return ESP_OK;
 }
 
@@ -299,8 +339,6 @@ esp_err_t radio_init(radio_rx_cb_t rx, radio_tx_cb_t tx)
         .intr_type = GPIO_INTR_POSEDGE,
     };
     ESP_RETURN_ON_ERROR(gpio_config(&dio0), TAG, "DIO0");
-    esp_err_t err = gpio_install_isr_service(0);
-    ESP_RETURN_ON_FALSE(err == ESP_OK || err == ESP_ERR_INVALID_STATE, err, TAG, "ISR service");
     ESP_RETURN_ON_ERROR(gpio_isr_handler_add(PIN_DIO0, dio0_isr, NULL), TAG, "DIO0 ISR");
     stats.ready = true;
     ESP_LOGI(TAG, "SX1276 ready: %lu Hz, BW %lu Hz, SF%d, CR 4/%d, %d dBm",
