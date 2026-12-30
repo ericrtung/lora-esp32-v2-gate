@@ -16,7 +16,8 @@ messaging node with an HTTPS dashboard and a JSON API:
   `/api` and `/api/openapi.json`.
 - Shows WiFi SSID, IP address, LoRa status, battery percentage, device name, the
   last four hex digits of the signing key fingerprint and a messages-heard
-  counter on the OLED. The OLED clears after 15 seconds; press `PRG` to redraw it.
+  counter on the OLED. The OLED clears after 15 seconds; press `PRG` to wake it.
+  On wake, the controller resets and receives a fresh frame before it turns on.
   Incoming LoRa messages flash the built-in LED without waking the display.
 
 ## Build and flash

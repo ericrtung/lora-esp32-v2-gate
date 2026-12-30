@@ -29,6 +29,7 @@ static const char *TAG = "status_oled";
 static i2c_master_bus_handle_t bus;
 static esp_lcd_panel_io_handle_t io;
 static esp_lcd_panel_handle_t panel;
+static bool panel_needs_init;
 static adc_oneshot_unit_handle_t battery_adc;
 static adc_cali_handle_t battery_calibration;
 static uint8_t pixels[WIDTH * HEIGHT / 8];
@@ -84,11 +85,35 @@ static void draw_line(unsigned page, const char *text)
     draw_text(page, 0, text, COLS);
 }
 
+static esp_err_t init_panel(void)
+{
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(panel), TAG, "panel reset");
+    return esp_lcd_panel_init(panel);
+}
+
+static esp_err_t write_frame(void)
+{
+    if (panel_needs_init) {
+        ESP_RETURN_ON_ERROR(init_panel(), TAG, "panel init");
+    }
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_draw_bitmap(panel, 0, 0, WIDTH, HEIGHT, pixels),
+                        TAG, "frame transfer");
+    if (panel_needs_init) {
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "panel display on");
+        panel_needs_init = false;
+    }
+    return ESP_OK;
+}
+
 static esp_err_t draw_frame(void)
 {
-    esp_err_t err = esp_lcd_panel_draw_bitmap(panel, 0, 0, WIDTH, HEIGHT, pixels);
-    if (err != ESP_OK && i2c_master_bus_reset(bus) == ESP_OK) {
-        err = esp_lcd_panel_draw_bitmap(panel, 0, 0, WIDTH, HEIGHT, pixels);
+    esp_err_t err = write_frame();
+    if (err != ESP_OK) {
+        panel_needs_init = true;
+        if (err == ESP_ERR_TIMEOUT || err == ESP_ERR_INVALID_RESPONSE) {
+            ESP_RETURN_ON_ERROR(i2c_master_bus_reset(bus), TAG, "I2C bus reset");
+            err = write_frame();
+        }
     }
     return err;
 }
@@ -181,8 +206,7 @@ static esp_err_t create_panel(void)
         .reset_gpio_num = 16, .bits_per_pixel = 1, .vendor_config = &ssd1306_config,
     };
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_ssd1306(io, &panel_config, &panel), TAG, "panel");
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(panel), TAG, "panel reset");
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel), TAG, "panel init");
+    ESP_RETURN_ON_ERROR(init_panel(), TAG, "panel init");
     return esp_lcd_panel_disp_on_off(panel, true);
 }
 
@@ -202,6 +226,8 @@ esp_err_t status_oled_init(void)
 esp_err_t status_oled_set_awake(bool awake)
 {
     if (awake) {
+        // Reset the controller's addressing and scan alignment with the next frame.
+        panel_needs_init = true;
         return ESP_OK;
     }
     memset(pixels, 0, sizeof(pixels));
