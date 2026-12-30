@@ -14,8 +14,9 @@ messaging node with an HTTPS dashboard and a JSON API:
   messages, peer verification, a radio log and device settings.
 - Exposes the same features to scripts and agents at `/api/v1`, documented at
   `/api` and `/api/openapi.json`.
-- Shows Wi-Fi SSID, IP address, LoRa status, the last four hex digits of the
-  signing key fingerprint and a messages-heard counter on the OLED.
+- Shows WiFi SSID, IP address, LoRa status, battery percentage, device name, the
+  last four hex digits of the signing key fingerprint and a messages-heard
+  counter on the OLED.
 
 ## Build and flash
 

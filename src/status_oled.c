@@ -6,14 +6,26 @@
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
+#include "esp_adc/adc_oneshot.h"
 #include "esp_check.h"
+#include "esp_log.h"
 #include "esp_lcd_io_i2c.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_ssd1306.h"
 
 enum { WIDTH = 128, HEIGHT = 64, CELL = 6, COLS = WIDTH / CELL };
+enum {
+    BATTERY_CHANNEL = ADC_CHANNEL_1,
+    BATTERY_DIVIDER_RATIO = 3,
+    BATTERY_MIN_MV = 3000,
+    BATTERY_MAX_MV = 4200,
+};
 static const char *TAG = "status_oled";
 static esp_lcd_panel_handle_t panel;
+static adc_oneshot_unit_handle_t battery_adc;
+static adc_cali_handle_t battery_calibration;
 static uint8_t pixels[WIDTH * HEIGHT / 8];
 
 static const uint8_t font[95][5] = {
@@ -51,15 +63,88 @@ static const uint8_t font[95][5] = {
     ['{'-32]={0,8,54,65}, ['|'-32]={0,0,127}, ['}'-32]={0,65,54,8}, ['~'-32]={8,4,8,16,8},
 };
 
-static void draw_line(unsigned page, const char *text)
+static void draw_text(unsigned page, unsigned column, const char *text, size_t limit)
 {
-    for (size_t i = 0; i < COLS && text[i]; ++i) {
+    for (size_t i = 0; i < limit && column + i < COLS && text[i]; ++i) {
         unsigned char c = text[i];
         if (c < 32 || c > 126) {
             c = '?';
         }
-        memcpy(&pixels[WIDTH * page + CELL * i], font[c - 32], sizeof(font[0]));
+        memcpy(&pixels[WIDTH * page + CELL * (column + i)], font[c - 32], sizeof(font[0]));
     }
+}
+
+static void draw_line(unsigned page, const char *text)
+{
+    draw_text(page, 0, text, COLS);
+}
+
+static void init_battery(void)
+{
+    const adc_oneshot_unit_init_cfg_t unit_config = {
+        .unit_id = ADC_UNIT_1,
+        .ulp_mode = ADC_ULP_MODE_DISABLE,
+    };
+    esp_err_t err = adc_oneshot_new_unit(&unit_config, &battery_adc);
+    if (err == ESP_OK) {
+        const adc_oneshot_chan_cfg_t channel_config = {
+            .atten = ADC_ATTEN_DB_12,
+            .bitwidth = ADC_BITWIDTH_DEFAULT,
+        };
+        err = adc_oneshot_config_channel(battery_adc, BATTERY_CHANNEL, &channel_config);
+    }
+    if (err == ESP_OK) {
+        const adc_cali_line_fitting_config_t calibration_config = {
+            .unit_id = ADC_UNIT_1,
+            .atten = ADC_ATTEN_DB_12,
+            .bitwidth = ADC_BITWIDTH_DEFAULT,
+            .default_vref = 1100,
+        };
+        err = adc_cali_create_scheme_line_fitting(&calibration_config,
+                                                   &battery_calibration);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Battery monitor unavailable: %s", esp_err_to_name(err));
+    }
+}
+
+static int battery_percent(void)
+{
+    static int last_debug_mv = -1;
+    if (!battery_adc || !battery_calibration) {
+        return -1;
+    }
+    int64_t raw_total = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+        int raw;
+        esp_err_t err = adc_oneshot_read(battery_adc, BATTERY_CHANNEL, &raw);
+        if (err != ESP_OK) {
+            return -1;
+        }
+        raw_total += raw;
+    }
+    int measured_mv;
+    if (adc_cali_raw_to_voltage(battery_calibration, (int)(raw_total / 16),
+                                &measured_mv) != ESP_OK) {
+        return -1;
+    }
+    int battery_mv = measured_mv * BATTERY_DIVIDER_RATIO;
+    int difference = last_debug_mv < 0 ? battery_mv : battery_mv - last_debug_mv;
+    if (difference < 0) {
+        difference = -difference;
+    }
+    if (last_debug_mv < 0 || difference >= 50) {
+        ESP_LOGI(TAG, "Battery ADC: raw=%d, sensed=%d mV, battery=%d mV",
+                 (int)(raw_total / 16), measured_mv, battery_mv);
+        last_debug_mv = battery_mv;
+    }
+    if (battery_mv <= BATTERY_MIN_MV) {
+        return 0;
+    }
+    if (battery_mv >= BATTERY_MAX_MV) {
+        return 100;
+    }
+    return (battery_mv - BATTERY_MIN_MV) * 100 / (BATTERY_MAX_MV - BATTERY_MIN_MV);
 }
 
 esp_err_t status_oled_init(void)
@@ -93,26 +178,40 @@ esp_err_t status_oled_init(void)
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_ssd1306(io, &panel_config, &panel), TAG, "panel");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(panel), TAG, "panel reset");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel), TAG, "panel init");
-    return esp_lcd_panel_disp_on_off(panel, true);
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "panel display");
+    init_battery();
+    return ESP_OK;
 }
 
 esp_err_t status_oled_show(const char *ssid, const char *ipv4, const char *radio,
-                          const char *short_key, uint32_t heard)
+                          const char *short_key, const char *name, uint32_t heard)
 {
-    char line[COLS + 1];
+    char line[96];
+    int battery = battery_percent();
     memset(pixels, 0, sizeof(pixels));
-    draw_line(0, "Wi-Fi:");
-    draw_line(1, ssid);
-    if (strlen(ssid) > COLS) {
-        draw_line(2, ssid + COLS);
+
+    snprintf(line, sizeof(line), battery >= 0 ? "%d%%" : "--%%", battery);
+    unsigned battery_column = COLS - strlen(line);
+    draw_text(0, battery_column, line, strlen(line));
+
+    const char *wifi_status = ssid;
+    if (strcmp(ssid, "Connecting") == 0) {
+        wifi_status = "Init";
+    } else if (strcmp(ssid, "Reconnecting") == 0) {
+        wifi_status = "Retry";
+    }
+    snprintf(line, sizeof(line), "WiFi: %s", wifi_status);
+    draw_text(0, 0, line, battery_column);
+    if (strlen(line) > battery_column) {
+        draw_line(1, line + battery_column);
     }
     snprintf(line, sizeof(line), "IP: %s", ipv4);
-    draw_line(3, line);
-    draw_line(4, radio);
+    draw_line(2, line);
+    draw_line(3, radio);
     snprintf(line, sizeof(line), "Key ID: %s", short_key);
-    draw_line(5, line);
-    draw_line(6, "Messages heard:");
-    snprintf(line, sizeof(line), "%" PRIu32, heard);
+    draw_line(4, line);
+    draw_line(6, name);
+    snprintf(line, sizeof(line), "Messages heard: %" PRIu32, heard);
     draw_line(7, line);
     return esp_lcd_panel_draw_bitmap(panel, 0, 0, WIDTH, HEIGHT, pixels);
 }

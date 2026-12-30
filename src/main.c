@@ -72,10 +72,11 @@ static void heard_changed(void)
 static void oled_task(void *arg)
 {
     const char *short_key = identity.fingerprint + sizeof(identity.fingerprint) - 5;
-    char last[160] = "";
     for (;;) {
         net_status_t net;
         get_net_status(&net);
+        char name[MESH_NAME_MAX + 1];
+        mesh_get_name(name);
         char radio[24];
         if (mesh_radio_ready()) {
             unsigned peers = mesh_active_peers();
@@ -84,15 +85,9 @@ static void oled_task(void *arg)
             snprintf(radio, sizeof(radio), "LoRa: no radio");
         }
         uint32_t heard = mesh_heard();
-        char current[160];
-        snprintf(current, sizeof(current), "%s|%s|%s|%lu", net.ssid, net.ip, radio,
-                 (unsigned long)heard);
-        if (strcmp(current, last) != 0) {
-            esp_err_t err = status_oled_show(net.ssid, net.ip, radio, short_key, heard);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "OLED update failed: %s", esp_err_to_name(err));
-            }
-            memcpy(last, current, sizeof(last));
+        esp_err_t err = status_oled_show(net.ssid, net.ip, radio, short_key, name, heard);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "OLED update failed: %s", esp_err_to_name(err));
         }
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5000));
     }
