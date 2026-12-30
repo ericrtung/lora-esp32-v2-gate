@@ -1,47 +1,120 @@
-# Heltec WiFi LoRa 32 V2
+# LoRa Gate for Heltec WiFi LoRa 32 V2
 
-A PlatformIO project using ESP-IDF for the Heltec WiFi LoRa 32 V2. The
-firmware supports USB Wi-Fi provisioning and shows connection status on
-the onboard OLED. LoRa and the HTTPS dashboard are not implemented yet.
+ESP-IDF firmware (PlatformIO) that turns a Heltec WiFi LoRa 32 V2 into a LoRa
+messaging node with an HTTPS dashboard and a JSON API:
 
-Open this folder in VS Code with the PlatformIO extension, or use PlatformIO
-Core from a terminal:
+- Joins Wi-Fi with credentials provisioned over USB and rejoins after reboot.
+- Discovers other boards over LoRa through signed beacons and keeps a
+  user-chosen device name.
+- Each board generates its own P-256 signing and key-agreement keys. Public
+  messages are signed; direct messages are end-to-end encrypted (ECDH +
+  AES-256-GCM) and retried until an authenticated ACK arrives.
+- Serves a password-protected dashboard over HTTPS (self-signed certificate)
+  listing peers in near real time, with public and direct chat, raw JSON
+  messages, peer verification, a radio log and device settings.
+- Exposes the same features to scripts and agents at `/api/v1`, documented at
+  `/api` and `/api/openapi.json`.
+- Shows Wi-Fi SSID, IP address, LoRa status, the last four hex digits of the
+  signing key fingerprint and a messages-heard counter on the OLED.
+
+## Build and flash
+
+Use the Makefile, or PlatformIO directly (`pio run`, `pio run -t upload`,
+`pio device monitor`). Run `make help` for all targets:
 
 ```sh
-pio run
-pio run --target upload
-pio device monitor
+make build      # compile
+make flash      # compile, upload and open the serial monitor
+make monitor    # serial monitor at 115200 baud (Ctrl+C exits)
 ```
 
-Connect the board over USB before uploading. The serial monitor runs at
-115200 baud. If PlatformIO cannot identify the port automatically, set
-`upload_port` and `monitor_port` in `platformio.ini`.
+The Makefile prefers the PlatformIO extension's installation
+(`~/.platformio/penv/bin/pio`) and uses `/dev/ttyUSB0`; override with
+`PORT=/dev/ttyUSB1`. Close any open serial monitor before uploading.
 
-## Provision Wi-Fi over USB
+The firmware uses a custom partition table (`partitions.csv`) with a 3 MB app
+partition. NVS keeps its default offset, so the device identity and settings
+survive reflashing.
 
-After flashing a test board, run this from the project directory in the
-VS Code WSL terminal:
+## First-time setup over USB
+
+Serial input is not echoed. Each target opens the serial monitor; type the
+command shown and press Enter, then answer the prompts.
+
+1. `make provision`: Wi-Fi SSID, WPA2/WPA3 passphrase and device name. The
+   board restarts and joins the network.
+2. `make password`: dashboard password (10-64 characters, entered twice).
+   Setting a new password signs out existing browser sessions.
+3. `make token` (optional): creates an API bearer token for scripts and agents.
+   It is printed once and only its hash is stored; running it again revokes the
+   previous token.
+4. `make status`: prints the dashboard URL, key fingerprint, TLS certificate
+   SHA-256 and the public-key pin for curl.
+
+## Dashboard
+
+Open `https://<device-ip>/` (plain HTTP redirects to HTTPS). The certificate
+is self-signed and generated on the device at first boot, so the browser will
+warn once. Before accepting, compare the certificate SHA-256 the browser shows
+with the `TLS SHA-256` line from `make status`.
+
+- **Messages:** a Public channel plus one direct channel per peer, with unread
+  badges and delivery state (queued, sent, delivered, failed). Choose *Text*
+  (sent as `{"text": "..."}`) or *JSON* (any JSON value). The byte counter
+  shows the minified size against the limit: 177 bytes public, 205 bytes direct.
+- **Peers:** names, IDs, full fingerprints, last heard, signal strength,
+  verification and forget. Peer keys are pinned the first time a valid beacon
+  is heard. Mark a peer verified only after comparing its fingerprint with that
+  device's own `status` output or dashboard. Duplicate names are flagged.
+- **Radio log, Device, API:** recent packets and counters; rename, identity,
+  network, TLS pin and system information; curl examples for the API.
+- **Notifications:** optional browser notifications and an unread count in the
+  tab title.
+
+Message history is kept in RAM (latest 32 messages) and is cleared on reboot.
+The dashboard polls the device every 1.5 seconds.
+
+## API for scripts and agents
+
+See `https://<device-ip>/api` for the full reference. Authenticate with the
+token from `make token` and pin the certificate's public key (from
+`make status` or the dashboard's Device tab):
 
 ```sh
-make provision
+export LORA_TOKEN=lg_...
+export LORA_PIN='sha256//<pin>'
+lora() { curl -sk --pinnedpubkey "$LORA_PIN" -H "Authorization: Bearer $LORA_TOKEN" "$@"; }
+
+lora https://<device-ip>/api/v1/state
+lora -X POST https://<device-ip>/api/v1/messages -H 'Content-Type: application/json' \
+  -d '{"to":"public","payload":{"text":"hello"}}'
 ```
 
-This opens the serial monitor without flashing the board. It prefers the
-PlatformIO extension's Linux installation when available and uses
-`/dev/ttyUSB0` by default. To choose another port, run
-`make provision PORT=/dev/ttyUSB1`.
+`-k` only skips CA validation; curl still refuses a server whose key does not
+match the pin. Payloads and names received over LoRa come from other devices
+and should be handled as untrusted data.
 
-In the monitor, type `provision` and press Enter, then follow the prompts for
-Wi-Fi SSID, WPA2/WPA3 passphrase, and device name. The firmware does not echo the
-input.
-After saving, the board reboots and tries to join the configured network.
-Repeat the same command to change the settings. The passphrase and signing
-key are stored in device flash; this project does not enable flash encryption.
+## Radio settings and compliance
 
-The OLED shows the SSID and IPv4 address after the board gets an IP, and
-clears the address on disconnect. The four-character key ID is a suffix
-of the signing public-key fingerprint and is for display, not verification.
-The messages-heard count stays at zero until LoRa reception is implemented.
+US 915 MHz band: 915.0 MHz, 500 kHz bandwidth, SF9, CR 4/5, sync word 0x12,
+14 dBm on PA_BOOST. Transmissions use listen-before-talk and are limited to a
+10% duty cycle. Every board must use the same settings (see `src/radio.h`).
+You are responsible for making sure your antenna, power and channel use comply
+with local regulations. Do not transmit without an antenna attached.
+
+## Security notes and limitations
+
+- Peer keys use trust on first use. The first beacon heard from a device is
+  not authenticated; verify fingerprints out of band.
+- Flash encryption is not enabled. Anyone with physical access can read the
+  Wi-Fi passphrase, device keys, TLS key and password hash.
+- Replay protection uses per-boot epochs and sequence windows. Right after the
+  receiving board reboots, one replay of a message from a sender's current boot
+  could be accepted.
+- Login attempts are rate limited with an exponential lockout. Up to four
+  browser sessions are kept in RAM, so sessions end when the board reboots.
+- Some routers with protected management frames (802.11w) refuse to reconnect
+  for 10-20 seconds after a quick reboot. The firmware keeps retrying.
 
 ## Expose the USB serial port to WSL
 
@@ -74,6 +147,3 @@ board.
 If VS Code reports missing ESP-IDF headers, run **PlatformIO: Rebuild
 IntelliSense Index** from the Command Palette, or regenerate the VS Code
 configuration with `pio project init --ide vscode`.
-
-LoRa support is not configured yet. Before transmitting, choose settings
-appropriate for the board's radio frequency and local regulations.

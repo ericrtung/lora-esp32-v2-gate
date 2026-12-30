@@ -96,8 +96,8 @@ esp_err_t status_oled_init(void)
     return esp_lcd_panel_disp_on_off(panel, true);
 }
 
-esp_err_t status_oled_show(const char *ssid, const char *ipv4, const char *short_key,
-                          uint32_t heard)
+esp_err_t status_oled_show(const char *ssid, const char *ipv4, const char *radio,
+                          const char *short_key, uint32_t heard)
 {
     char line[COLS + 1];
     memset(pixels, 0, sizeof(pixels));
@@ -108,7 +108,7 @@ esp_err_t status_oled_show(const char *ssid, const char *ipv4, const char *short
     }
     snprintf(line, sizeof(line), "IP: %s", ipv4);
     draw_line(3, line);
-    draw_line(4, "LoRa not active");
+    draw_line(4, radio);
     snprintf(line, sizeof(line), "Key ID: %s", short_key);
     draw_line(5, line);
     draw_line(6, "Messages heard:");

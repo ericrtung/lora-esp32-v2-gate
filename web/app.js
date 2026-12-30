@@ -1,0 +1,691 @@
+'use strict';
+
+// All device-supplied strings (peer names, payloads, notes) are rendered with
+// textContent only: they come from other radios and are untrusted.
+
+const $ = (id) => document.getElementById(id);
+const POLL_MS = 1500;
+
+const ui = {
+  state: null,
+  version: null,
+  tab: 'messages',
+  channel: 'public',
+  lastMessageId: null,
+  pollTimer: null,
+  offline: false,
+  forceScroll: false,
+  notify: 'Notification' in window && Notification.permission === 'granted',
+};
+
+class ApiError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function api(method, path, body) {
+  const opts = { method, credentials: 'same-origin', headers: {} };
+  if (body !== undefined) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  let data = null;
+  try { data = await res.json(); } catch (_) { /* empty body */ }
+  if (!res.ok) {
+    const err = (data && data.error) || {};
+    throw new ApiError(res.status, err.code || 'http_' + res.status, err.message || res.statusText);
+  }
+  return data;
+}
+
+function el(tag, props, ...children) {
+  const node = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'class') node.className = v;
+      else if (k === 'text') node.textContent = v;
+      else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+      else node.setAttribute(k, v === true ? '' : v);
+    }
+  }
+  for (const c of children) {
+    if (c !== null && c !== undefined && c !== false) node.append(c);
+  }
+  return node;
+}
+
+function kv(dl, rows) {
+  dl.replaceChildren();
+  for (const [k, v, cls] of rows) {
+    dl.append(el('dt', { text: k }), el('dd', { text: v === null || v === undefined ? '—' : String(v), class: cls }));
+  }
+}
+
+function ago(ms) {
+  if (ms === null || ms === undefined) return 'never';
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 5) return 'just now';
+  if (s < 60) return s + 's ago';
+  if (s < 3600) return Math.floor(s / 60) + 'm ago';
+  if (s < 86400) return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm ago';
+  return Math.floor(s / 86400) + 'd ago';
+}
+
+function duration(ms) {
+  const s = Math.floor(ms / 1000);
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return (d ? d + 'd ' : '') + (d || h ? h + 'h ' : '') + m + 'm ' + (s % 60) + 's';
+}
+
+// Device timestamps are milliseconds since boot; map them onto the browser clock.
+function clockAt(atMs) {
+  const date = new Date(Date.now() - (ui.state.now_ms - atMs));
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function signal(rssi, snr) {
+  if (rssi === null || rssi === undefined) return '—';
+  return rssi + ' dBm / ' + Number(snr).toFixed(1) + ' dB SNR';
+}
+
+function fingerprintGroups(fp) {
+  return fp.match(/.{1,4}/g).join(' ');
+}
+
+function peerById(id) {
+  return ui.state ? ui.state.peers.find((p) => p.id === id) : undefined;
+}
+
+function peerLabel(id, fallbackName) {
+  const p = peerById(id);
+  return (p && p.name) || fallbackName || id.slice(-4);
+}
+
+// ---------------------------------------------------------------- views
+
+function show(view) {
+  $('login-view').hidden = view !== 'login';
+  $('app-view').hidden = view !== 'app';
+  $('top-actions').hidden = view !== 'app';
+  $('chips').hidden = view !== 'app';
+}
+
+async function checkSession() {
+  try {
+    const s = await api('GET', '/api/v1/session');
+    if (s.authenticated) {
+      show('app');
+      startPolling();
+    } else {
+      showLogin(s.password_set);
+    }
+  } catch (e) {
+    showLogin(true, 'Could not reach the device: ' + e.message);
+  }
+}
+
+function showLogin(passwordSet, error) {
+  stopPolling();
+  ui.state = null;
+  ui.version = null;
+  ui.lastMessageId = null;
+  show('login');
+  $('login-hint').textContent = passwordSet
+    ? 'Enter the dashboard password set over USB serial.'
+    : 'No dashboard password is set yet. Connect the board over USB and run "make password", then sign in.';
+  $('login-error').textContent = error || '';
+  $('password').focus();
+}
+
+$('login-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const button = $('login-form').querySelector('button');
+  button.disabled = true;
+  $('login-error').textContent = '';
+  try {
+    await api('POST', '/api/v1/login', { password: $('password').value });
+    $('password').value = '';
+    show('app');
+    startPolling();
+  } catch (e) {
+    $('login-error').textContent = e.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$('logout').addEventListener('click', async () => {
+  try { await api('POST', '/api/v1/logout'); } catch (_) { /* ignore */ }
+  showLogin(true);
+});
+
+// -------------------------------------------------------------- polling
+
+function startPolling() {
+  stopPolling();
+  ui.pollTimer = setTimeout(poll, 0);
+}
+
+function stopPolling() {
+  clearTimeout(ui.pollTimer);
+  ui.pollTimer = null;
+}
+
+async function poll() {
+  ui.pollTimer = null;
+  try {
+    const q = ui.version === null ? '' : '?since=' + ui.version;
+    const data = await api('GET', '/api/v1/state' + q);
+    setOffline(false);
+    if (data.changed) {
+      ui.version = data.version;
+      const previous = ui.state;
+      ui.state = data;
+      notifyNew(previous, data);
+      render();
+    } else if (ui.state) {
+      ui.state.now_ms = data.now_ms;
+      renderTimes();
+    }
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) {
+      showLogin(true, 'Your session ended. Sign in again.');
+      return;
+    }
+    setOffline(true);
+  }
+  if (ui.pollTimer === null && !$('app-view').hidden) {
+    ui.pollTimer = setTimeout(poll, document.hidden ? POLL_MS * 4 : POLL_MS);
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !$('app-view').hidden) {
+    startPolling();
+    markChannelRead();
+  }
+});
+
+function setOffline(offline) {
+  if (ui.offline === offline) return;
+  ui.offline = offline;
+  renderChips();
+}
+
+// ---------------------------------------------------------- notifications
+
+function notifyNew(previous, next) {
+  const maxId = next.messages.reduce((a, m) => Math.max(a, m.id), 0);
+  if (previous && ui.lastMessageId !== null && ui.notify) {
+    for (const m of next.messages) {
+      if (m.direction !== 'in' || m.id <= ui.lastMessageId) continue;
+      const viewing = !document.hidden && ui.tab === 'messages' && channelOf(m) === ui.channel;
+      if (viewing) continue;
+      const title = peerLabel(m.from, m.from_name) + (m.channel === 'public' ? ' · Public' : ' · Direct');
+      try {
+        new Notification(title, { body: summary(m.payload).slice(0, 140), tag: 'lora-' + m.id });
+      } catch (_) { /* notifications unsupported in this context */ }
+    }
+  }
+  ui.lastMessageId = maxId;
+}
+
+$('notify').addEventListener('click', async () => {
+  if (!('Notification' in window)) {
+    alert('This browser does not support notifications.');
+    return;
+  }
+  if (Notification.permission === 'granted') {
+    ui.notify = !ui.notify;
+  } else {
+    ui.notify = (await Notification.requestPermission()) === 'granted';
+  }
+  renderNotifyButton();
+});
+
+function renderNotifyButton() {
+  const b = $('notify');
+  b.textContent = ui.notify ? 'Notifications on' : 'Notifications off';
+  b.classList.toggle('ghost', !ui.notify);
+}
+
+// ---------------------------------------------------------------- render
+
+function render() {
+  const st = ui.state;
+  if (!st) return;
+  $('device-name').textContent = st.self.name;
+  $('device-sub').textContent = 'key …' + st.self.short_id + ' · ' + (st.wifi.ip || 'no IP');
+  renderChips();
+  renderChannels();
+  renderThread();
+  renderComposer();
+  renderPeers();
+  renderLog();
+  renderDevice();
+  renderApi();
+  renderTitle();
+}
+
+function renderTimes() {
+  renderChannels();
+  if (ui.tab === 'peers') renderPeers();
+  if (ui.tab === 'log') renderLog();
+  if (ui.tab === 'device') renderDevice();
+}
+
+function renderChips() {
+  const st = ui.state;
+  const chips = $('chips');
+  chips.replaceChildren();
+  if (ui.offline) chips.append(el('span', { class: 'chip bad', text: 'Device unreachable' }));
+  if (!st) return;
+  chips.append(el('span', {
+    class: 'chip ' + (st.radio.ready ? 'good' : 'bad'),
+    text: st.radio.ready ? 'LoRa ' + (st.radio.frequency_hz / 1e6).toFixed(1) + ' MHz' : 'LoRa offline',
+  }));
+  const active = st.peers.filter((p) => p.active).length;
+  chips.append(el('span', { class: 'chip', text: active + ' active peer' + (active === 1 ? '' : 's') }));
+  chips.append(el('span', { class: 'chip', text: st.self.heard + ' heard' }));
+  if (st.radio.queued) chips.append(el('span', { class: 'chip warn', text: st.radio.queued + ' queued' }));
+}
+
+function totalUnread() {
+  const st = ui.state;
+  if (!st) return 0;
+  return st.self.public_unread + st.peers.reduce((a, p) => a + p.unread, 0);
+}
+
+function renderTitle() {
+  const n = totalUnread();
+  document.title = (n ? '(' + n + ') ' : '') + (ui.state ? ui.state.self.name + ' · ' : '') + 'LoRa Gate';
+  const badge = $('unread-count');
+  badge.hidden = n === 0;
+  badge.textContent = n;
+  $('peer-count').textContent = ui.state ? ui.state.peers.length : '';
+}
+
+function channelOf(m) {
+  if (m.channel === 'public') return 'public';
+  return m.direction === 'in' ? m.from : m.to;
+}
+
+function renderChannels() {
+  const st = ui.state;
+  const list = $('channel-list');
+  list.replaceChildren();
+  const item = (key, name, sub, unread, dotClass, tag) => {
+    list.append(el('li', {
+      class: 'channel' + (ui.channel === key ? ' selected' : ''),
+      role: 'button',
+      tabindex: '0',
+      onclick: () => selectChannel(key),
+      onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectChannel(key); } },
+    },
+    el('span', { class: 'dot ' + dotClass }),
+    el('span', { class: 'channel-text' },
+      el('span', { class: 'channel-name', text: name }),
+      el('span', { class: 'muted small', text: sub })),
+    tag,
+    unread ? el('span', { class: 'badge', text: unread }) : null));
+  };
+  item('public', '# Public', 'signed broadcast', st.self.public_unread, 'public', null);
+  const peers = [...st.peers].sort((a, b) => (b.active - a.active) || ((b.last_seen_ms ?? -1) - (a.last_seen_ms ?? -1)));
+  for (const p of peers) {
+    const seen = p.last_seen_ms === null ? null : st.now_ms - p.last_seen_ms;
+    const sub = p.active ? 'active · ' + ago(seen) : 'last heard ' + (seen === null ? 'before reboot' : ago(seen));
+    const tag = p.name_conflict
+      ? el('span', { class: 'tag warn', title: 'Another peer uses the same name', text: 'dup name' })
+      : p.verified ? el('span', { class: 'tag good', title: 'Fingerprint verified', text: '✓' }) : null;
+    item(p.id, p.name + ' …' + p.short_id, sub, p.unread, p.active ? 'on' : 'off', tag);
+  }
+}
+
+function selectChannel(key) {
+  ui.channel = key;
+  ui.forceScroll = true;
+  showTab('messages');
+  renderChannels();
+  renderComposer();
+  $('compose').focus();
+}
+
+async function markChannelRead() {
+  const st = ui.state;
+  if (!st || document.hidden || ui.tab !== 'messages') return;
+  const unread = ui.channel === 'public' ? st.self.public_unread : (peerById(ui.channel) || {}).unread;
+  if (!unread) return;
+  try { await api('POST', '/api/v1/read', { channel: ui.channel }); } catch (_) { /* next poll retries */ }
+}
+
+function isTextPayload(payload) {
+  return payload !== null && typeof payload === 'object' && !Array.isArray(payload) &&
+    Object.keys(payload).length === 1 && typeof payload.text === 'string';
+}
+
+function summary(payload) {
+  return isTextPayload(payload) ? payload.text : JSON.stringify(payload);
+}
+
+function renderThread() {
+  const st = ui.state;
+  const thread = $('thread');
+  const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 40;
+  if (ui.channel !== 'public' && !peerById(ui.channel)) ui.channel = 'public';
+  const peer = ui.channel === 'public' ? null : peerById(ui.channel);
+
+  if (!peer) {
+    $('conv-title').textContent = '# Public';
+    $('conv-sub').textContent = 'Signed with each device key and readable by every radio in range.';
+  } else {
+    $('conv-title').textContent = peer.name + ' …' + peer.short_id;
+    $('conv-sub').textContent = 'End-to-end encrypted · ' +
+      (peer.verified ? 'fingerprint verified' : 'fingerprint not verified') +
+      (peer.name_conflict ? ' · WARNING: another peer uses this name' : '') +
+      ' · ' + signal(peer.rssi, peer.snr);
+  }
+
+  const msgs = st.messages.filter((m) => channelOf(m) === ui.channel);
+  thread.replaceChildren();
+  if (!msgs.length) {
+    thread.append(el('li', {
+      class: 'empty muted',
+      text: (peer ? 'No direct messages yet.' : 'No public messages yet.') + ' History is kept in RAM and cleared on reboot.',
+    }));
+  }
+  for (const m of msgs) {
+    const out = m.direction === 'out';
+    const p = out ? null : peerById(m.from);
+    const body = isTextPayload(m.payload)
+      ? el('div', { class: 'text', text: m.payload.text })
+      : el('pre', { class: 'json', text: JSON.stringify(m.payload, null, 2) });
+    const meta = [clockAt(m.at_ms)];
+    if (out) {
+      meta.push(m.channel === 'direct' && m.attempts > 1 ? m.state + ' · ' + m.attempts + ' tries' : m.state);
+    } else {
+      meta.push(signal(m.rssi, m.snr));
+    }
+    thread.append(el('li', { class: 'msg ' + (out ? 'out' : 'in') + ' state-' + m.state },
+      el('div', { class: 'msg-head' },
+        el('span', { class: 'msg-who', text: out ? 'You' : peerLabel(m.from, m.from_name) }),
+        !out ? el('span', { class: 'mono muted small', text: '…' + (p ? p.short_id : m.from.slice(-4)) }) : null,
+        p && p.name_conflict ? el('span', { class: 'tag warn', text: 'dup name' }) : null,
+        p && p.verified ? el('span', { class: 'tag good', text: '✓' }) : null,
+        el('span', { class: 'muted small msg-meta', text: meta.join(' · ') })),
+      body));
+  }
+  if (atBottom || ui.forceScroll) {
+    thread.scrollTop = thread.scrollHeight;
+    ui.forceScroll = false;
+  }
+  markChannelRead();
+}
+
+// ------------------------------------------------------------- composer
+
+function composerMode() {
+  return document.querySelector('input[name="mode"]:checked').value;
+}
+
+function composerPayload() {
+  const raw = $('compose').value;
+  if (!raw.trim()) return {};
+  if (composerMode() === 'text') return { payload: { text: raw } };
+  try {
+    return { payload: JSON.parse(raw) };
+  } catch (e) {
+    return { error: 'Invalid JSON: ' + e.message };
+  }
+}
+
+function renderComposer() {
+  const st = ui.state;
+  if (!st) return;
+  const limit = ui.channel === 'public' ? st.self.limits.public : st.self.limits.direct;
+  const r = composerPayload();
+  const bytes = r.payload === undefined ? 0 : new TextEncoder().encode(JSON.stringify(r.payload)).length;
+  const counter = $('byte-count');
+  counter.textContent = bytes + ' / ' + limit + ' bytes';
+  counter.classList.toggle('error', bytes > limit);
+  const err = $('send-error');
+  if (r.error) err.textContent = r.error;
+  else if (!st.radio.ready) err.textContent = 'LoRa radio unavailable';
+  else if (err.dataset.sticky !== '1') err.textContent = '';
+  $('send').disabled = !st.radio.ready || r.payload === undefined || bytes > limit;
+  $('compose').placeholder = composerMode() === 'json'
+    ? 'Any JSON value, e.g. {"temp": 21.5}'
+    : (ui.channel === 'public' ? 'Message everyone in range' : 'Encrypted message to this peer');
+}
+
+$('compose').addEventListener('input', () => { $('send-error').dataset.sticky = ''; renderComposer(); });
+for (const r of document.querySelectorAll('input[name="mode"]')) r.addEventListener('change', renderComposer);
+$('compose').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && composerMode() === 'text') {
+    e.preventDefault();
+    $('composer').requestSubmit();
+  }
+});
+
+$('composer').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const r = composerPayload();
+  if (r.payload === undefined || $('send').disabled) return;
+  $('send').disabled = true;
+  try {
+    await api('POST', '/api/v1/messages', { to: ui.channel, payload: r.payload });
+    $('compose').value = '';
+    $('send-error').dataset.sticky = '';
+    ui.forceScroll = true;
+    startPolling();
+  } catch (e) {
+    $('send-error').textContent = e.message;
+    $('send-error').dataset.sticky = '1';
+  } finally {
+    renderComposer();
+  }
+});
+
+// ----------------------------------------------------------------- peers
+
+function renderPeers() {
+  const st = ui.state;
+  const grid = $('peer-list');
+  grid.replaceChildren();
+  if (!st.peers.length) {
+    grid.append(el('p', { class: 'muted', text: 'No peers yet. Power up another board in range or press Discover.' }));
+    return;
+  }
+  const tpl = $('peer-card');
+  for (const p of st.peers) {
+    const card = tpl.content.firstElementChild.cloneNode(true);
+    card.querySelector('.dot').classList.add(p.active ? 'on' : 'off');
+    card.querySelector('.peer-name').textContent = p.name;
+    card.querySelector('.peer-short').textContent = '…' + p.short_id;
+    const tags = card.querySelector('.tags');
+    if (p.verified) tags.append(el('span', { class: 'tag good', text: 'verified' }));
+    if (p.name_conflict) tags.append(el('span', { class: 'tag warn', text: 'duplicate name' }));
+    if (p.unread) tags.append(el('span', { class: 'badge', text: p.unread }));
+    card.querySelector('.peer-id').textContent = p.id;
+    card.querySelector('.peer-fp').textContent = fingerprintGroups(p.fingerprint);
+    card.querySelector('.peer-seen').textContent = p.last_seen_ms === null
+      ? 'not since this device rebooted'
+      : ago(st.now_ms - p.last_seen_ms) + (p.active ? ' (active)' : '');
+    card.querySelector('.peer-signal').textContent = signal(p.rssi, p.snr);
+    card.querySelector('.peer-heard').textContent = p.heard + ' received';
+    card.querySelector('.peer-message').addEventListener('click', () => selectChannel(p.id));
+    const verify = card.querySelector('.peer-verify');
+    verify.textContent = p.verified ? 'Unverify' : 'Mark verified';
+    verify.addEventListener('click', async () => {
+      if (!p.verified && !confirm('Only mark this peer verified after comparing its full fingerprint with ' +
+        "the one on that device's own dashboard or serial status output:\n\n" + fingerprintGroups(p.fingerprint))) return;
+      await action(() => api('POST', '/api/v1/peers/' + p.id + '/verify', { verified: !p.verified }));
+    });
+    card.querySelector('.peer-forget').addEventListener('click', async () => {
+      if (!confirm('Forget ' + p.name + ' …' + p.short_id + '? Its pinned keys are deleted and re-learned from its next beacon.')) return;
+      if (ui.channel === p.id) ui.channel = 'public';
+      await action(() => api('DELETE', '/api/v1/peers/' + p.id));
+    });
+    grid.append(card);
+  }
+}
+
+async function action(fn) {
+  try {
+    await fn();
+    startPolling();
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+// ------------------------------------------------------------------- log
+
+function renderLog() {
+  const st = ui.state;
+  const r = st.radio;
+  const stats = $('radio-stats');
+  stats.replaceChildren();
+  const stat = (label, value) => stats.append(el('div', { class: 'stat' },
+    el('div', { class: 'stat-value', text: value }),
+    el('div', { class: 'muted small', text: label })));
+  stat('RX packets', r.rx_packets);
+  stat('CRC errors', r.rx_crc_errors);
+  stat('TX packets', r.tx_packets);
+  stat('TX dropped', r.tx_dropped);
+  stat('Airtime', (r.airtime_ms / 1000).toFixed(1) + ' s');
+  stat('Queued', r.queued);
+
+  const body = $('log-body');
+  body.replaceChildren();
+  if (!st.log.length) {
+    body.append(el('tr', {}, el('td', { colspan: '8', class: 'muted', text: 'No radio traffic yet.' })));
+  }
+  for (const e of [...st.log].reverse()) {
+    body.append(el('tr', { class: e.dir },
+      el('td', { text: clockAt(e.at_ms) }),
+      el('td', { text: e.dir.toUpperCase() }),
+      el('td', { text: e.type }),
+      el('td', { text: e.peer ? peerLabel(e.peer) + ' …' + ((peerById(e.peer) || {}).short_id || e.peer.slice(-4)) : '—' }),
+      el('td', { text: e.len }),
+      el('td', { text: e.rssi ?? '' }),
+      el('td', { text: e.snr === undefined ? '' : Number(e.snr).toFixed(1) }),
+      el('td', { text: e.note })));
+  }
+}
+
+// ---------------------------------------------------------------- device
+
+function renderDevice() {
+  const st = ui.state;
+  const rename = $('rename');
+  if (document.activeElement !== rename) rename.value = st.self.name;
+  kv($('identity'), [
+    ['Device ID', st.self.id, 'mono'],
+    ['Short key', '…' + st.self.short_id, 'mono'],
+    ['Signing key fingerprint', fingerprintGroups(st.self.fingerprint), 'mono wrap'],
+    ['Messages heard', st.self.heard],
+  ]);
+  kv($('network'), [
+    ['Wi-Fi', st.wifi.connected ? st.wifi.ssid : 'disconnected'],
+    ['IP address', st.wifi.ip || '—', 'mono'],
+    ['Certificate SHA-256', st.tls.cert_sha256, 'mono wrap'],
+    ['Public-key pin (curl)', 'sha256//' + st.tls.spki_pin, 'mono wrap'],
+  ]);
+  const r = st.radio;
+  kv($('radio'), [
+    ['Status', r.ready ? 'ready' : 'unavailable'],
+    ['Frequency', (r.frequency_hz / 1e6).toFixed(3) + ' MHz'],
+    ['Bandwidth', r.bandwidth_hz / 1000 + ' kHz'],
+    ['Spreading factor', 'SF' + r.spreading_factor],
+    ['Coding rate', r.coding_rate],
+    ['TX power', r.tx_power_dbm + ' dBm'],
+    ['Payload limits', 'public ' + st.self.limits.public + ' B · direct ' + st.self.limits.direct + ' B'],
+  ]);
+  kv($('system'), [
+    ['Uptime', duration(st.system.uptime_ms)],
+    ['Free heap', (st.system.free_heap / 1024).toFixed(1) + ' KiB'],
+    ['Minimum free heap', (st.system.min_free_heap / 1024).toFixed(1) + ' KiB'],
+    ['API token', st.system.api_token_set ? 'set' : 'not set (run "make token")'],
+  ]);
+}
+
+$('rename-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const status = $('rename-status');
+  status.className = 'small';
+  try {
+    await api('POST', '/api/v1/self', { name: $('rename').value });
+    status.textContent = 'Saved and announced to peers.';
+    $('rename').blur();
+    startPolling();
+  } catch (e) {
+    status.textContent = e.message;
+    status.className = 'small error';
+  }
+});
+
+$('discover').addEventListener('click', async () => {
+  const b = $('discover');
+  b.disabled = true;
+  try {
+    await api('POST', '/api/v1/discover');
+    b.textContent = 'Beacon sent';
+    startPolling();
+  } catch (e) {
+    alert(e.message);
+  }
+  setTimeout(() => { b.textContent = 'Discover'; b.disabled = false; }, 3000);
+});
+
+// ------------------------------------------------------------------- api
+
+function renderApi() {
+  const st = ui.state;
+  const base = 'https://' + location.host;
+  const peer = st.peers[0] ? st.peers[0].id : 'PEER_ID';
+  $('api-example').textContent = [
+    '# Token comes from the serial "token" command (shown once).',
+    'export LORA_TOKEN=lg_...',
+    "export LORA_PIN='sha256//" + st.tls.spki_pin + "'",
+    'lora() { curl -sk --pinnedpubkey "$LORA_PIN" -H "Authorization: Bearer $LORA_TOKEN" "$@"; }',
+    '',
+    '# Device, peers, recent messages and radio log',
+    'lora ' + base + '/api/v1/state',
+    '',
+    '# Signed public broadcast',
+    'lora -X POST ' + base + "/api/v1/messages -H 'Content-Type: application/json' \\",
+    "  -d '{\"to\":\"public\",\"payload\":{\"text\":\"hello\"}}'",
+    '',
+    '# Encrypted direct message (any JSON payload)',
+    'lora -X POST ' + base + "/api/v1/messages -H 'Content-Type: application/json' \\",
+    "  -d '{\"to\":\"" + peer + "\",\"payload\":{\"temp\":21.5}}'",
+    '',
+    '# Messages newer than a known id',
+    'lora "' + base + '/api/v1/messages?after=0"',
+  ].join('\n');
+}
+
+// ------------------------------------------------------------------ tabs
+
+function showTab(tab) {
+  ui.tab = tab;
+  for (const b of document.querySelectorAll('[role="tab"]')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
+  for (const p of document.querySelectorAll('.tab-panel')) p.hidden = p.id !== 'tab-' + tab;
+  if (ui.state) {
+    renderTimes();
+    if (tab === 'messages') {
+      ui.forceScroll = true;
+      renderThread();
+    }
+  }
+}
+
+for (const b of document.querySelectorAll('[role="tab"]')) b.addEventListener('click', () => showTab(b.dataset.tab));
+
+renderNotifyButton();
+checkSession();
