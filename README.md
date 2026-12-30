@@ -19,7 +19,14 @@ messaging node with an HTTPS dashboard and a JSON API:
 
 ## Build and flash
 
-Use the Makefile, or PlatformIO directly (`pio run`, `pio run -t upload`,
+On a fresh checkout, install the pinned PlatformIO Core version into a
+repository-local virtual environment:
+
+```sh
+make setup
+```
+
+Then use the Makefile, or PlatformIO directly (`pio run`, `pio run -t upload`,
 `pio device monitor`). Run `make help` for all targets:
 
 ```sh
@@ -28,9 +35,11 @@ make flash      # compile, upload and open the serial monitor
 make monitor    # serial monitor at 115200 baud (Ctrl+C exits)
 ```
 
-The Makefile prefers the PlatformIO extension's installation
-(`~/.platformio/penv/bin/pio`) and uses `/dev/ttyUSB0`; override with
-`PORT=/dev/ttyUSB1`. Close any open serial monitor before uploading.
+The Makefile prefers the local `.venv` installation, then the PlatformIO
+extension's installation (`~/.platformio/penv/bin/pio`), and finally `pio` from
+`PATH`. PlatformIO Core is pinned in the Makefile. The default serial port is
+`/dev/ttyUSB0`; override it with `PORT=/dev/ttyUSB1`. Close any open serial
+monitor before uploading.
 
 The firmware uses a custom partition table (`partitions.csv`) with a 3 MB app
 partition. NVS keeps its default offset, so the device identity and settings

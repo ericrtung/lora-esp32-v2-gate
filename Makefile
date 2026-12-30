@@ -1,9 +1,13 @@
-PIO ?= $(or $(wildcard $(HOME)/.platformio/penv/bin/pio),pio)
+PYTHON ?= python3
+PLATFORMIO_VERSION ?= 6.2.0
+VENV ?= .venv
+PIO ?= $(or $(wildcard $(VENV)/bin/pio),$(wildcard $(HOME)/.platformio/penv/bin/pio),pio)
 PORT ?= /dev/ttyUSB0
 
-.PHONY: help build upload flash monitor provision password token status clean
+.PHONY: help setup build upload flash monitor provision password token status clean
 
 help:
+	@echo 'make setup      install PlatformIO Core $(PLATFORMIO_VERSION) locally'
 	@echo 'make build      compile the firmware'
 	@echo 'make flash      compile, upload to $(PORT) and open the serial monitor'
 	@echo 'make upload     compile and upload only'
@@ -13,6 +17,10 @@ help:
 	@echo 'make token      create an API bearer token (shown once)'
 	@echo 'make status     show IP, fingerprints and the TLS pin'
 	@echo 'Override the port with PORT=/dev/ttyUSB1'
+
+setup:
+	$(PYTHON) -m venv "$(VENV)"
+	"$(VENV)/bin/python" -m pip install --upgrade "platformio==$(PLATFORMIO_VERSION)"
 
 build:
 	@"$(PIO)" run
