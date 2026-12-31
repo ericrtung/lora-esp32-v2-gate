@@ -20,6 +20,14 @@ messaging node with an HTTPS dashboard and a JSON API:
   On wake, the controller resets and receives a fresh frame before it turns on.
   Incoming LoRa messages flash the built-in LED without waking the display.
 
+The OLED battery percentage is a voltage estimate for a standard single-cell
+3.7 V nominal LiPo (4.2 V full), not a direct measurement of remaining charge.
+It uses the 220 kΩ / 100 kΩ divider in the
+[Heltec schematic](https://docs.heltec.org/en/node/esp32/wifi_lora_32/hardware_update_log.html).
+For troubleshooting, wake the OLED with `PRG` and look for the `Battery ADC`
+line in `make monitor`; it logs the sensed and estimated battery voltage on
+the first reading and when the estimated voltage changes by at least 50 mV.
+
 ## Build and flash
 
 On a fresh checkout, install the pinned PlatformIO Core version into a

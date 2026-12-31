@@ -21,7 +21,8 @@
 enum { WIDTH = 128, HEIGHT = 64, CELL = 6, COLS = WIDTH / CELL };
 enum {
     BATTERY_CHANNEL = ADC_CHANNEL_1,
-    BATTERY_DIVIDER_RATIO = 3,
+    BATTERY_DIVIDER_HIGH_KOHM = 220,
+    BATTERY_DIVIDER_LOW_KOHM = 100,
     BATTERY_MIN_MV = 3000,
     BATTERY_MAX_MV = 4200,
 };
@@ -147,6 +148,24 @@ static void init_battery(void)
     }
 }
 
+static int battery_mv_from_adc(int measured_mv)
+{
+    return (measured_mv * (BATTERY_DIVIDER_HIGH_KOHM + BATTERY_DIVIDER_LOW_KOHM) +
+            BATTERY_DIVIDER_LOW_KOHM / 2) / BATTERY_DIVIDER_LOW_KOHM;
+}
+
+static int battery_percent_from_mv(int battery_mv)
+{
+    if (battery_mv <= BATTERY_MIN_MV) {
+        return 0;
+    }
+    if (battery_mv >= BATTERY_MAX_MV) {
+        return 100;
+    }
+    const int range = BATTERY_MAX_MV - BATTERY_MIN_MV;
+    return ((battery_mv - BATTERY_MIN_MV) * 100 + range / 2) / range;
+}
+
 static int battery_percent(void)
 {
     static int last_debug_mv = -1;
@@ -167,7 +186,7 @@ static int battery_percent(void)
                                 &measured_mv) != ESP_OK) {
         return -1;
     }
-    int battery_mv = measured_mv * BATTERY_DIVIDER_RATIO;
+    int battery_mv = battery_mv_from_adc(measured_mv);
     int difference = last_debug_mv < 0 ? battery_mv : battery_mv - last_debug_mv;
     if (difference < 0) {
         difference = -difference;
@@ -177,13 +196,7 @@ static int battery_percent(void)
                  (int)(raw_total / 16), measured_mv, battery_mv);
         last_debug_mv = battery_mv;
     }
-    if (battery_mv <= BATTERY_MIN_MV) {
-        return 0;
-    }
-    if (battery_mv >= BATTERY_MAX_MV) {
-        return 100;
-    }
-    return (battery_mv - BATTERY_MIN_MV) * 100 / (BATTERY_MAX_MV - BATTERY_MIN_MV);
+    return battery_percent_from_mv(battery_mv);
 }
 
 static esp_err_t create_panel(void)
