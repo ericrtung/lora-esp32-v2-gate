@@ -5,6 +5,7 @@
 
 const $ = (id) => document.getElementById(id);
 const POLL_MS = 1500;
+const SESSION_RENEW_MS = 24 * 60 * 60 * 1000;
 
 const ui = {
   state: null,
@@ -13,6 +14,8 @@ const ui = {
   channel: 'public',
   lastMessageId: null,
   pollTimer: null,
+  sessionCheckedAt: 0,
+  copyTimer: null,
   offline: false,
   forceScroll: false,
   notify: 'Notification' in window && Notification.permission === 'granted',
@@ -62,7 +65,7 @@ function el(tag, props, ...children) {
 function kv(dl, rows) {
   dl.replaceChildren();
   for (const [k, v, cls] of rows) {
-    dl.append(el('dt', { text: k }), el('dd', { text: v === null || v === undefined ? '—' : String(v), class: cls }));
+    dl.append(el('dt', { text: k }), el('dd', { class: cls }, v instanceof Node ? v : String(v ?? '—')));
   }
 }
 
@@ -97,6 +100,31 @@ function fingerprintGroups(fp) {
   return fp.match(/.{1,4}/g).join(' ');
 }
 
+function fingerprintButton(device, id) {
+  const fp = device.fingerprint;
+  return el('button', {
+    id,
+    type: 'button',
+    class: 'fingerprint',
+    text: device.short_id,
+    title: fp,
+    'aria-label': 'Copy signing-key fingerprint ending in ' + device.short_id,
+    onclick: async () => {
+      const status = $('copy-status');
+      clearTimeout(ui.copyTimer);
+      status.textContent = '';
+      try {
+        if (!navigator.clipboard) throw new Error('Clipboard access is unavailable.');
+        await navigator.clipboard.writeText(fp);
+        status.textContent = 'Fingerprint copied.';
+      } catch (e) {
+        status.textContent = 'Could not copy fingerprint: ' + e.message;
+      }
+      ui.copyTimer = setTimeout(() => { status.textContent = ''; }, 4000);
+    },
+  });
+}
+
 function peerById(id) {
   return ui.state ? ui.state.peers.find((p) => p.id === id) : undefined;
 }
@@ -113,6 +141,7 @@ function show(view) {
   $('app-view').hidden = view !== 'app';
   $('top-actions').hidden = view !== 'app';
   $('chips').hidden = view !== 'app';
+  if (view === 'app') ui.sessionCheckedAt = Date.now();
 }
 
 async function checkSession() {
@@ -134,6 +163,9 @@ function showLogin(passwordSet, error) {
   ui.state = null;
   ui.version = null;
   ui.lastMessageId = null;
+  $('device-sub').replaceChildren();
+  $('log-body').replaceChildren();
+  $('copy-status').textContent = '';
   show('login');
   $('login-hint').textContent = passwordSet
     ? 'Enter the dashboard password set over USB serial.'
@@ -160,8 +192,16 @@ $('login-form').addEventListener('submit', async (ev) => {
 });
 
 $('logout').addEventListener('click', async () => {
-  try { await api('POST', '/api/v1/logout'); } catch (_) { /* ignore */ }
-  showLogin(true);
+  const button = $('logout');
+  button.disabled = true;
+  try {
+    await api('POST', '/api/v1/logout');
+    showLogin(true);
+  } catch (e) {
+    alert('Could not sign out: ' + e.message);
+  } finally {
+    button.disabled = false;
+  }
 });
 
 // -------------------------------------------------------------- polling
@@ -178,10 +218,22 @@ function stopPolling() {
 
 async function poll() {
   ui.pollTimer = null;
+  const app = $('app-view');
   try {
+    if (Date.now() - ui.sessionCheckedAt >= SESSION_RENEW_MS) {
+      const session = await api('GET', '/api/v1/session');
+      if (app.hidden) return;
+      if (!session.authenticated) {
+        showLogin(session.password_set, 'Your session ended. Sign in again.');
+        return;
+      }
+      ui.sessionCheckedAt = Date.now();
+    }
     const q = ui.version === null ? '' : '?since=' + ui.version;
     const data = await api('GET', '/api/v1/state' + q);
+    if (app.hidden) return;
     setOffline(false);
+    const focusedId = document.activeElement?.id;
     if (data.changed) {
       ui.version = data.version;
       const previous = ui.state;
@@ -192,14 +244,16 @@ async function poll() {
       ui.state.now_ms = data.now_ms;
       renderTimes();
     }
+    if (focusedId && document.activeElement === document.body) $(focusedId)?.focus({ preventScroll: true });
   } catch (e) {
+    if (app.hidden) return;
     if (e instanceof ApiError && e.status === 401) {
       showLogin(true, 'Your session ended. Sign in again.');
       return;
     }
     setOffline(true);
   }
-  if (ui.pollTimer === null && !$('app-view').hidden) {
+  if (ui.pollTimer === null && !app.hidden) {
     ui.pollTimer = setTimeout(poll, document.hidden ? POLL_MS * 4 : POLL_MS);
   }
 }
@@ -260,7 +314,7 @@ function render() {
   const st = ui.state;
   if (!st) return;
   $('device-name').textContent = st.self.name;
-  $('device-sub').textContent = 'key …' + st.self.short_id + ' · ' + (st.wifi.ip || 'no IP');
+  $('device-sub').replaceChildren('key ', fingerprintButton(st.self, 'key-self'), ' · ' + (st.wifi.ip || 'no IP'));
   renderChips();
   renderChannels();
   renderThread();
@@ -319,22 +373,25 @@ function renderChannels() {
   const st = ui.state;
   const list = $('channel-list');
   list.replaceChildren();
-  const item = (key, name, sub, unread, dotClass, tag) => {
-    list.append(el('li', {
-      class: 'channel' + (ui.channel === key ? ' selected' : ''),
-      role: 'button',
-      tabindex: '0',
-      onclick: () => selectChannel(key),
-      onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectChannel(key); } },
-    },
-    el('span', { class: 'dot ' + dotClass }),
-    el('span', { class: 'channel-text' },
-      el('span', { class: 'channel-name', text: name }),
-      el('span', { class: 'muted small', text: sub })),
-    tag,
-    unread ? el('span', { class: 'badge', text: unread }) : null));
+  const item = (key, name, sub, unread, dotClass, tag, peer) => {
+    const selected = ui.channel === key;
+    list.append(el('li', { class: 'channel' + (selected ? ' selected' : '') },
+      el('button', {
+        id: 'channel-' + key,
+        type: 'button',
+        class: 'channel-select',
+        'aria-pressed': String(selected),
+        onclick: () => selectChannel(key),
+      },
+      el('span', { class: 'dot ' + dotClass }),
+      el('span', { class: 'channel-text' },
+        el('span', { class: 'channel-name', text: name }),
+        sub ? el('span', { class: 'muted small', text: sub }) : null),
+      tag,
+      unread ? el('span', { class: 'badge', text: unread }) : null),
+      peer ? fingerprintButton(peer, 'key-channel-' + key) : null));
   };
-  item('public', '# Public', 'signed broadcast', st.self.public_unread, 'public', null);
+  item('public', '# Public', null, st.self.public_unread, 'public', null);
   const peers = [...st.peers].sort((a, b) => (b.active - a.active) || ((b.last_seen_ms ?? -1) - (a.last_seen_ms ?? -1)));
   for (const p of peers) {
     const seen = p.last_seen_ms === null ? null : st.now_ms - p.last_seen_ms;
@@ -342,7 +399,7 @@ function renderChannels() {
     const tag = p.name_conflict
       ? el('span', { class: 'tag warn', title: 'Another peer uses the same name', text: 'dup name' })
       : p.verified ? el('span', { class: 'tag good', title: 'Fingerprint verified', text: '✓' }) : null;
-    item(p.id, p.name + ' …' + p.short_id, sub, p.unread, p.active ? 'on' : 'off', tag);
+    item(p.id, p.name, sub, p.unread, p.active ? 'on' : 'off', tag, p);
   }
 }
 
@@ -381,9 +438,10 @@ function renderThread() {
 
   if (!peer) {
     $('conv-title').textContent = '# Public';
-    $('conv-sub').textContent = 'Signed with each device key and readable by every radio in range.';
+    $('conv-sub').hidden = true;
   } else {
-    $('conv-title').textContent = peer.name + ' …' + peer.short_id;
+    $('conv-title').replaceChildren(peer.name, ' ', fingerprintButton(peer, 'key-conversation-' + peer.id));
+    $('conv-sub').hidden = false;
     $('conv-sub').textContent = 'End-to-end encrypted · ' +
       (peer.verified ? 'fingerprint verified' : 'fingerprint not verified') +
       (peer.name_conflict ? ' · WARNING: another peer uses this name' : '') +
@@ -404,19 +462,19 @@ function renderThread() {
     const body = isTextPayload(m.payload)
       ? el('div', { class: 'text', text: m.payload.text })
       : el('pre', { class: 'json', text: JSON.stringify(m.payload, null, 2) });
-    const meta = [clockAt(m.at_ms)];
-    if (out) {
-      meta.push(m.channel === 'direct' && m.attempts > 1 ? m.state + ' · ' + m.attempts + ' tries' : m.state);
-    } else {
-      meta.push(signal(m.rssi, m.snr));
-    }
+    const status = out
+      ? m.state + (m.channel === 'direct' && m.attempts > 1 ? ' · ' + m.attempts + ' tries' : '')
+      : signal(m.rssi, m.snr);
     thread.append(el('li', { class: 'msg ' + (out ? 'out' : 'in') + ' state-' + m.state },
       el('div', { class: 'msg-head' },
         el('span', { class: 'msg-who', text: out ? 'You' : peerLabel(m.from, m.from_name) }),
-        !out ? el('span', { class: 'mono muted small', text: '…' + (p ? p.short_id : m.from.slice(-4)) }) : null,
+        p ? fingerprintButton(p, 'key-message-' + m.id) : null,
         p && p.name_conflict ? el('span', { class: 'tag warn', text: 'dup name' }) : null,
         p && p.verified ? el('span', { class: 'tag good', text: '✓' }) : null,
-        el('span', { class: 'muted small msg-meta', text: meta.join(' · ') })),
+        el('span', { class: 'muted small msg-meta' },
+          el('span', { class: 'msg-status', text: status }),
+          ' ',
+          el('span', { class: 'msg-time', text: '· ' + clockAt(m.at_ms) }))),
       body));
   }
   if (atBottom || ui.forceScroll) {
@@ -505,8 +563,8 @@ function renderPeers() {
     const card = tpl.content.firstElementChild.cloneNode(true);
     card.querySelector('.dot').classList.add(p.active ? 'on' : 'off');
     card.querySelector('.peer-name').textContent = p.name;
-    card.querySelector('.peer-short').textContent = '…' + p.short_id;
     const tags = card.querySelector('.tags');
+    tags.before(fingerprintButton(p, 'key-peer-' + p.id));
     if (p.verified) tags.append(el('span', { class: 'tag good', text: 'verified' }));
     if (p.name_conflict) tags.append(el('span', { class: 'tag warn', text: 'duplicate name' }));
     if (p.unread) tags.append(el('span', { class: 'badge', text: p.unread }));
@@ -526,7 +584,7 @@ function renderPeers() {
       await action(() => api('POST', '/api/v1/peers/' + p.id + '/verify', { verified: !p.verified }));
     });
     card.querySelector('.peer-forget').addEventListener('click', async () => {
-      if (!confirm('Forget ' + p.name + ' …' + p.short_id + '? Its pinned keys are deleted and re-learned from its next beacon.')) return;
+      if (!confirm('Forget ' + p.name + ' (' + p.short_id + ')? Its pinned keys are deleted and re-learned from its next beacon.')) return;
       if (ui.channel === p.id) ui.channel = 'public';
       await action(() => api('DELETE', '/api/v1/peers/' + p.id));
     });
@@ -561,24 +619,52 @@ function renderLog() {
   stat('Queued', r.queued);
 
   const body = $('log-body');
+  const openMessages = new Set(Array.from(body.querySelectorAll('details[open]'), (detail) => detail.id));
+  const messages = new Map(st.messages.filter((m) => m.channel === 'public').map((m) => [m.id, m]));
   body.replaceChildren();
   if (!st.log.length) {
     body.append(el('tr', {}, el('td', { colspan: '8', class: 'muted', text: 'No radio traffic yet.' })));
   }
-  for (const e of [...st.log].reverse()) {
-    body.append(el('tr', { class: e.dir },
+  for (const [i, e] of st.log.entries()) {
+    const peer = peerById(e.peer);
+    const message = e.type === 'public' ? messages.get(e.message_id) : undefined;
+    const matching = message && (e.dir === 'rx' ? message.direction === 'in' : message.direction === 'out');
+    const detailId = 'log-message-' + e.message_id + '-' + e.at_ms;
+    const detail = matching ? el('details', { id: detailId, class: 'log-message', open: openMessages.has(detailId) },
+      el('summary', { id: detailId + '-toggle', text: 'Message' }),
+      el('pre', { text: isTextPayload(message.payload) ? message.payload.text : JSON.stringify(message.payload, null, 2) })) : null;
+    body.prepend(el('tr', { class: e.dir },
       el('td', { text: clockAt(e.at_ms) }),
       el('td', { text: e.dir.toUpperCase() }),
       el('td', { text: e.type }),
-      el('td', { text: e.peer ? peerLabel(e.peer) + ' …' + ((peerById(e.peer) || {}).short_id || e.peer.slice(-4)) : '—' }),
+      el('td', {}, e.peer ? peerLabel(e.peer) : '—',
+        peer ? ' ' : null, peer ? fingerprintButton(peer, 'key-log-' + e.at_ms + '-' + i) : null),
       el('td', { text: e.len }),
       el('td', { text: e.rssi ?? '' }),
       el('td', { text: e.snr === undefined ? '' : Number(e.snr).toFixed(1) }),
-      el('td', { text: e.note })));
+      el('td', {}, e.note, detail)));
   }
 }
 
 // ---------------------------------------------------------------- device
+
+const devicePanel = $('tab-device');
+const deviceTiles = Array.from(devicePanel.children);
+
+function sizeDeviceTiles() {
+  if (devicePanel.hidden || $('app-view').hidden) return;
+  devicePanel.style.removeProperty('--device-tile-height');
+  const tallest = Math.max(...deviceTiles.map((tile) => tile.getBoundingClientRect().height));
+  devicePanel.style.setProperty('--device-tile-height', tallest + 'px');
+}
+
+let deviceWidth;
+new ResizeObserver(([entry]) => {
+  if (entry.contentRect.width !== deviceWidth) {
+    deviceWidth = entry.contentRect.width;
+    requestAnimationFrame(sizeDeviceTiles);
+  }
+}).observe(devicePanel);
 
 function renderDevice() {
   const st = ui.state;
@@ -586,7 +672,7 @@ function renderDevice() {
   if (document.activeElement !== rename) rename.value = st.self.name;
   kv($('identity'), [
     ['Device ID', st.self.id, 'mono'],
-    ['Short key', '…' + st.self.short_id, 'mono'],
+    ['Short key', fingerprintButton(st.self, 'key-device')],
     ['Signing key fingerprint', fingerprintGroups(st.self.fingerprint), 'mono wrap'],
     ['Messages heard', st.self.heard],
   ]);
@@ -612,6 +698,7 @@ function renderDevice() {
     ['Minimum free heap', (st.system.min_free_heap / 1024).toFixed(1) + ' KiB'],
     ['API token', st.system.api_token_set ? 'set' : 'not set (run "make token")'],
   ]);
+  sizeDeviceTiles();
 }
 
 $('rename-form').addEventListener('submit', async (ev) => {
@@ -627,6 +714,7 @@ $('rename-form').addEventListener('submit', async (ev) => {
     status.textContent = e.message;
     status.className = 'small error';
   }
+  sizeDeviceTiles();
 });
 
 $('discover').addEventListener('click', async () => {

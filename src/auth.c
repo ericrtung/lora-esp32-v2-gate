@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "cryptoutil.h"
+#include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -11,9 +12,8 @@
 #include "nvs.h"
 
 #define PBKDF2_ITERATIONS 10000
-#define SESSION_IDLE_MS (12LL * 3600 * 1000)
-#define SESSION_MAX_MS (7LL * 24 * 3600 * 1000)
 #define MAX_SESSIONS 4
+#define SESSION_KEY "sessions_v1"
 
 typedef struct {
     uint8_t salt[16];
@@ -22,18 +22,18 @@ typedef struct {
 } password_record_t;
 
 typedef struct {
-    bool used;
-    uint8_t hash[32];
-    int64_t created_ms;
-    int64_t last_ms;
-} session_t;
+    uint8_t password_salt[16];
+    uint8_t count;
+    uint8_t hashes[MAX_SESSIONS][32];
+} session_store_t;
 
+static const char *TAG = "auth";
 static SemaphoreHandle_t lock;
 static password_record_t password;
 static bool have_password;
 static uint8_t token_hash[32];
 static bool have_token;
-static session_t sessions[MAX_SESSIONS];
+static session_store_t sessions;
 static unsigned failures;
 static int64_t locked_until_ms;
 
@@ -56,6 +56,17 @@ static esp_err_t save(const char *key, const void *data, size_t len)
     return err;
 }
 
+static esp_err_t save_sessions(const session_store_t *next)
+{
+    esp_err_t err = save(SESSION_KEY, next, sizeof(*next));
+    if (err == ESP_OK) {
+        sessions = *next;
+    } else {
+        ESP_LOGE(TAG, "Storing dashboard sessions failed: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
 esp_err_t auth_init(void)
 {
     lock = xSemaphoreCreateMutex();
@@ -73,6 +84,19 @@ esp_err_t auth_init(void)
     size = sizeof(token_hash);
     have_token = nvs_get_blob(nvs, "tok_hash", token_hash, &size) == ESP_OK &&
                  size == sizeof(token_hash);
+    if (have_password) {
+        session_store_t saved;
+        size = sizeof(saved);
+        err = nvs_get_blob(nvs, SESSION_KEY, &saved, &size);
+        if (err == ESP_OK && size == sizeof(saved) && saved.count <= MAX_SESSIONS) {
+            if (memcmp(saved.password_salt, password.salt, sizeof(password.salt)) == 0) {
+                sessions = saved;
+            }
+        } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+            ESP_LOGE(TAG, "Loading dashboard sessions failed: %s",
+                     esp_err_to_name(err == ESP_OK ? ESP_ERR_INVALID_SIZE : err));
+        }
+    }
     nvs_close(nvs);
     return ESP_OK;
 }
@@ -99,17 +123,17 @@ esp_err_t auth_set_password(const char *text)
                              rec.hash) != PSA_SUCCESS) {
         return ESP_FAIL;
     }
+    xSemaphoreTake(lock, portMAX_DELAY);
     esp_err_t err = save("pw_hash", &rec, sizeof(rec));
     if (err == ESP_OK) {
-        xSemaphoreTake(lock, portMAX_DELAY);
         password = rec;
         have_password = true;
-        // A new password signs out every existing dashboard session.
-        memset(sessions, 0, sizeof(sessions));
+        // The new salt also invalidates the previously stored sessions after a reboot.
+        memset(&sessions, 0, sizeof(sessions));
         failures = 0;
         locked_until_ms = 0;
-        xSemaphoreGive(lock);
     }
+    xSemaphoreGive(lock);
     mbedtls_platform_zeroize(&rec, sizeof(rec));
     return err;
 }
@@ -160,6 +184,10 @@ auth_result_t auth_login(const char *text, char session[AUTH_SESSION_HEX + 1],
     mbedtls_platform_zeroize(hash, sizeof(hash));
 
     xSemaphoreTake(lock, portMAX_DELAY);
+    if (memcmp(rec.salt, password.salt, sizeof(rec.salt)) != 0) {
+        xSemaphoreGive(lock);
+        return AUTH_DENIED;
+    }
     if (!ok) {
         ++failures;
         // Exponential lockout after repeated failures: 2 s, 4 s, ... capped at 5 minutes.
@@ -171,68 +199,87 @@ auth_result_t auth_login(const char *text, char session[AUTH_SESSION_HEX + 1],
         xSemaphoreGive(lock);
         return AUTH_DENIED;
     }
-    failures = 0;
-    session_t *slot = &sessions[0];
-    for (size_t i = 0; i < MAX_SESSIONS; ++i) {
-        if (!sessions[i].used) {
-            slot = &sessions[i];
-            break;
-        }
-        if (sessions[i].last_ms < slot->last_ms) {
-            slot = &sessions[i];
-        }
+    session_store_t next = sessions;
+    memcpy(next.password_salt, password.salt, sizeof(next.password_salt));
+    if (next.count == MAX_SESSIONS) {
+        memmove(next.hashes, next.hashes + 1, (MAX_SESSIONS - 1) * sizeof(next.hashes[0]));
+        --next.count;
     }
     uint8_t raw[32];
     esp_fill_random(raw, sizeof(raw));
     crypto_hex(raw, sizeof(raw), session);
-    crypto_sha256(session, AUTH_SESSION_HEX, slot->hash);
-    slot->used = true;
-    slot->created_ms = slot->last_ms = now_ms();
     mbedtls_platform_zeroize(raw, sizeof(raw));
+    esp_err_t err = ESP_FAIL;
+    if (crypto_sha256(session, AUTH_SESSION_HEX, next.hashes[next.count]) == PSA_SUCCESS) {
+        ++next.count;
+        err = save_sessions(&next);
+    } else {
+        ESP_LOGE(TAG, "Hashing dashboard session failed");
+    }
+    if (err != ESP_OK) {
+        mbedtls_platform_zeroize(session, AUTH_SESSION_HEX + 1);
+    } else {
+        failures = 0;
+        locked_until_ms = 0;
+    }
     xSemaphoreGive(lock);
-    return AUTH_OK;
+    return err == ESP_OK ? AUTH_OK : AUTH_ERROR;
 }
 
-static session_t *find_session(const char *session)
+static esp_err_t find_session(const char *session, int *index)
 {
-    uint8_t hash[32];
-    if (!session || strlen(session) != AUTH_SESSION_HEX ||
-        crypto_sha256(session, AUTH_SESSION_HEX, hash) != PSA_SUCCESS) {
-        return NULL;
+    *index = -1;
+    if (!session || strlen(session) != AUTH_SESSION_HEX) {
+        return ESP_OK;
     }
-    int64_t now = now_ms();
-    for (size_t i = 0; i < MAX_SESSIONS; ++i) {
-        session_t *s = &sessions[i];
-        if (s->used && crypto_equal(s->hash, hash, sizeof(hash))) {
-            if (now - s->last_ms > SESSION_IDLE_MS || now - s->created_ms > SESSION_MAX_MS) {
-                s->used = false;
-                return NULL;
-            }
-            return s;
+    uint8_t hash[32];
+    if (crypto_sha256(session, AUTH_SESSION_HEX, hash) != PSA_SUCCESS) {
+        ESP_LOGE(TAG, "Hashing dashboard session failed");
+        return ESP_FAIL;
+    }
+    for (int i = 0; i < sessions.count; ++i) {
+        if (crypto_equal(sessions.hashes[i], hash, sizeof(hash))) {
+            *index = i;
+            break;
         }
     }
-    return NULL;
+    return ESP_OK;
 }
 
 bool auth_check_session(const char *session)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
-    session_t *s = find_session(session);
-    if (s) {
-        s->last_ms = now_ms();
+    int index;
+    bool ok = find_session(session, &index) == ESP_OK && index >= 0;
+    if (ok && index < sessions.count - 1) {
+        // Keep recency in RAM; ordinary polling must not write to flash.
+        uint8_t hash[sizeof(sessions.hashes[0])];
+        memcpy(hash, sessions.hashes[index], sizeof(hash));
+        memmove(sessions.hashes[index], sessions.hashes[index + 1],
+                (sessions.count - index - 1) * sizeof(hash));
+        memcpy(sessions.hashes[sessions.count - 1], hash, sizeof(hash));
     }
     xSemaphoreGive(lock);
-    return s != NULL;
+    return ok;
 }
 
-void auth_end_session(const char *session)
+esp_err_t auth_end_session(const char *session)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
-    session_t *s = find_session(session);
-    if (s) {
-        s->used = false;
+    int index;
+    esp_err_t err = find_session(session, &index);
+    if (err == ESP_OK && index >= 0) {
+        session_store_t next = sessions;
+        --next.count;
+        if (index < next.count) {
+            memmove(next.hashes[index], next.hashes[index + 1],
+                    (next.count - index) * sizeof(next.hashes[0]));
+        }
+        memset(next.hashes[next.count], 0, sizeof(next.hashes[0]));
+        err = save_sessions(&next);
     }
     xSemaphoreGive(lock);
+    return err;
 }
 
 bool auth_check_token(const char *token)

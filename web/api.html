@@ -37,7 +37,9 @@ It is shown once; running it again replaces the old token. Send it on every requ
 export LORA_PIN='sha256//BASE64_PIN'
 lora() { curl -sk --pinnedpubkey "$LORA_PIN" -H "Authorization: Bearer $LORA_TOKEN" "$@"; }</pre>
 <p>Browser sessions use an HttpOnly cookie from <code>POST /api/v1/login</code>; cookie-authenticated changes must
-carry a matching <code>Origin</code> header. Bearer-token requests do not need one.</p>
+carry a matching <code>Origin</code> header. Sessions survive device reboots, and a valid browser session cookie
+is renewed by <code>GET /api/v1/session</code>. Sign out to revoke the session. Bearer-token requests do not
+need an <code>Origin</code> header.</p>
 
 <h2>3. Endpoints</h2>
 <table class="log">

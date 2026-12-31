@@ -78,13 +78,18 @@ with the `TLS SHA-256` line from `make status`.
   verification and forget. Peer keys are pinned the first time a valid beacon
   is heard. Mark a peer verified only after comparing its fingerprint with that
   device's own `status` output or dashboard. Duplicate names are flagged.
-- **Radio log, Device, API:** recent packets and counters; rename, identity,
-  network, TLS pin and system information; curl examples for the API.
+- **Radio log:** recent packets and counters. Expand **Message** to read the
+  payload of a queued or accepted public message still in history. Direct and
+  other packets show metadata only.
+- **Device and API:** rename, identity, network, TLS pin and system
+  information; curl examples and a link to the API documentation.
 - **Notifications:** optional browser notifications and an unread count in the
   tab title.
 
 Message history is kept in RAM (latest 32 messages) and is cleared on reboot.
 The dashboard polls the device every 1.5 seconds.
+Hover over a four-character signing-key fingerprint to see the full value, or
+activate it to copy the full fingerprint.
 
 ## API for scripts and agents
 
@@ -127,8 +132,12 @@ without an antenna attached.
 - Replay protection uses per-boot epochs and sequence windows. Right after the
   receiving board reboots, one replay of a message from a sender's current boot
   could be accepted.
-- Login attempts are rate limited with an exponential lockout. Up to four
-  browser sessions are kept in RAM, so sessions end when the board reboots.
+- Login attempts are rate limited with an exponential lockout. The device
+  stores hashes for up to four browser sessions in flash so they survive a
+  reboot. Signing out revokes that browser's session; changing the password
+  revokes all sessions. The browser cookie is renewed when you open the
+  dashboard and during continued use. Clearing site data, browser cookie
+  expiry, or a fifth login replacing a session can require signing in again.
 - Some routers with protected management frames (802.11w) refuse to reconnect
   for 10-20 seconds after a quick reboot. The firmware keeps retrying.
 

@@ -15,6 +15,9 @@
 
 #define MAX_BODY 2048
 #define SESSION_COOKIE "lg_session"
+#define SESSION_COOKIE_ATTRS "; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age="
+#define SESSION_COOKIE_MAX_AGE "34560000"
+#define SESSION_COOKIE_CAP 160
 
 extern const char index_html_start[] asm("_binary_index_html_start");
 extern const char index_html_end[] asm("_binary_index_html_end");
@@ -113,7 +116,13 @@ static esp_err_t send_sb(httpd_req_t *req, const char *status, strbuf_t *sb)
 
 typedef enum { CALLER_NONE, CALLER_SESSION, CALLER_TOKEN } caller_t;
 
-static caller_t authenticate(httpd_req_t *req)
+static void format_session_cookie(char cookie[SESSION_COOKIE_CAP], const char *session)
+{
+    snprintf(cookie, SESSION_COOKIE_CAP,
+             SESSION_COOKIE "=%s" SESSION_COOKIE_ATTRS SESSION_COOKIE_MAX_AGE, session);
+}
+
+static caller_t authenticate(httpd_req_t *req, char renewed_cookie[SESSION_COOKIE_CAP])
 {
     char header[96];
     if (httpd_req_get_hdr_value_str(req, "Authorization", header, sizeof(header)) == ESP_OK) {
@@ -123,11 +132,13 @@ static caller_t authenticate(httpd_req_t *req)
     }
     char session[AUTH_SESSION_HEX + 2];
     size_t len = sizeof(session);
-    if (httpd_req_get_cookie_val(req, SESSION_COOKIE, session, &len) == ESP_OK &&
-        auth_check_session(session)) {
-        return CALLER_SESSION;
+    bool ok = httpd_req_get_cookie_val(req, SESSION_COOKIE, session, &len) == ESP_OK &&
+              auth_check_session(session);
+    if (ok && renewed_cookie) {
+        format_session_cookie(renewed_cookie, session);
     }
-    return CALLER_NONE;
+    mbedtls_platform_zeroize(session, sizeof(session));
+    return ok ? CALLER_SESSION : CALLER_NONE;
 }
 
 // Browser requests that change state must come from this origin (CSRF defence in depth on
@@ -145,7 +156,7 @@ static bool same_origin(httpd_req_t *req)
 
 static bool require_auth(httpd_req_t *req, bool mutating)
 {
-    caller_t caller = authenticate(req);
+    caller_t caller = authenticate(req, NULL);
     if (caller == CALLER_NONE) {
         send_error(req, "401 Unauthorized", "unauthorized",
                    "Sign in on the dashboard or send 'Authorization: Bearer <token>'");
@@ -269,12 +280,19 @@ static esp_err_t api_v1_get(httpd_req_t *req)
     const char *query = q ? q + 1 : NULL;
 
     if (strcmp(path, "/api/v1/session") == 0) {
+        char cookie[SESSION_COOKIE_CAP];
+        caller_t caller = authenticate(req, cookie);
         strbuf_t sb;
         sb_init(&sb, 96);
         sb_printf(&sb, "{\"authenticated\":%s,\"password_set\":%s}",
-                  authenticate(req) != CALLER_NONE ? "true" : "false",
+                  caller != CALLER_NONE ? "true" : "false",
                   auth_has_password() ? "true" : "false");
-        return send_sb(req, "200 OK", &sb);
+        if (caller == CALLER_SESSION && !sb.failed) {
+            httpd_resp_set_hdr(req, "Set-Cookie", cookie);
+        }
+        esp_err_t err = send_sb(req, "200 OK", &sb);
+        mbedtls_platform_zeroize(cookie, sizeof(cookie));
+        return err;
     }
     if (!require_auth(req, false)) {
         return ESP_OK;
@@ -354,13 +372,15 @@ static esp_err_t post_login(httpd_req_t *req)
         return send_error(req, "429 Too Many Requests", "rate_limited",
                           "Too many failed attempts; try again later");
     }
+    if (result == AUTH_ERROR) {
+        return send_error(req, "500 Internal Server Error", "internal",
+                          "Could not save dashboard session");
+    }
     if (result != AUTH_OK) {
         return send_error(req, "401 Unauthorized", "unauthorized", "Wrong password");
     }
-    char cookie[160];
-    snprintf(cookie, sizeof(cookie),
-             SESSION_COOKIE "=%s; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=604800",
-             session);
+    char cookie[SESSION_COOKIE_CAP];
+    format_session_cookie(cookie, session);
     httpd_resp_set_hdr(req, "Set-Cookie", cookie);
     esp_err_t err = send_json(req, "200 OK", "{\"ok\":true}", 11);
     mbedtls_platform_zeroize(cookie, sizeof(cookie));
@@ -376,10 +396,14 @@ static esp_err_t post_logout(httpd_req_t *req)
     char session[AUTH_SESSION_HEX + 2];
     size_t len = sizeof(session);
     if (httpd_req_get_cookie_val(req, SESSION_COOKIE, session, &len) == ESP_OK) {
-        auth_end_session(session);
+        esp_err_t err = auth_end_session(session);
+        mbedtls_platform_zeroize(session, sizeof(session));
+        if (err != ESP_OK) {
+            return send_error(req, "500 Internal Server Error", "internal",
+                              "Could not end dashboard session");
+        }
     }
-    httpd_resp_set_hdr(req, "Set-Cookie",
-                       SESSION_COOKIE "=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0");
+    httpd_resp_set_hdr(req, "Set-Cookie", SESSION_COOKIE "=" SESSION_COOKIE_ATTRS "0");
     return send_json(req, "200 OK", "{\"ok\":true}", 11);
 }
 

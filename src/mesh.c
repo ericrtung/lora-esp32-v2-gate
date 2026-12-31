@@ -75,6 +75,7 @@ typedef struct {
 
 typedef struct {
     int64_t at_ms;
+    uint32_t message_id;
     bool tx;
     uint8_t type;
     uint8_t peer[IDENTITY_ID_LEN];
@@ -162,13 +163,13 @@ static void changed(void)
     ++version;
 }
 
-static void add_log(bool tx, uint8_t type, const uint8_t *peer, size_t len, int rssi, float snr,
-                    const char *note)
+static void add_log_entry(bool tx, uint8_t type, const uint8_t *peer, size_t len, int rssi,
+                          float snr, const char *note, uint32_t message_id)
 {
     xSemaphoreTakeRecursive(lock, portMAX_DELAY);
     log_entry_t *e = &radio_log[log_head];
-    *e = (log_entry_t){.at_ms = now_ms(), .tx = tx, .type = type, .len = len, .rssi = rssi,
-                       .snr = snr, .has_peer = peer != NULL};
+    *e = (log_entry_t){.at_ms = now_ms(), .message_id = message_id, .tx = tx, .type = type,
+                       .len = len, .rssi = rssi, .snr = snr, .has_peer = peer != NULL};
     if (peer) {
         memcpy(e->peer, peer, IDENTITY_ID_LEN);
     }
@@ -179,6 +180,12 @@ static void add_log(bool tx, uint8_t type, const uint8_t *peer, size_t len, int 
     }
     changed();
     xSemaphoreGiveRecursive(lock);
+}
+
+static void add_log(bool tx, uint8_t type, const uint8_t *peer, size_t len, int rssi, float snr,
+                    const char *note)
+{
+    add_log_entry(tx, type, peer, len, rssi, snr, note, 0);
 }
 
 static uint32_t next_seq(void)
@@ -579,7 +586,7 @@ static bool handle_public(const uint8_t *f, size_t len, int rssi, float snr)
         ++public_unread;
         count_heard();
         counted = true;
-        add_log(false, TYPE_PUBLIC, src, len, rssi, snr, "accepted");
+        add_log_entry(false, TYPE_PUBLIC, src, len, rssi, snr, "accepted", m->id);
     }
     xSemaphoreGiveRecursive(lock);
     return counted;
@@ -940,7 +947,7 @@ esp_err_t mesh_send(const char *peer_hex, const char *json, size_t len, uint32_t
                 m->state = MSG_QUEUED;
                 m->attempts = 1;
                 *message_id = m->id;
-                add_log(true, TYPE_PUBLIC, NULL, n, 0, 0, "public");
+                add_log_entry(true, TYPE_PUBLIC, NULL, n, 0, 0, "public", m->id);
             } else {
                 m->state = MSG_FAILED;
                 err = ESP_ERR_NO_MEM;
@@ -1270,6 +1277,9 @@ void mesh_export(strbuf_t *sb)
         }
         if (!e->tx) {
             sb_printf(sb, "\"rssi\":%d,\"snr\":%.1f,", e->rssi, e->snr);
+        }
+        if (e->message_id) {
+            sb_printf(sb, "\"message_id\":%" PRIu32 ",", e->message_id);
         }
         sb_puts(sb, "\"note\":");
         sb_json_string(sb, e->note);

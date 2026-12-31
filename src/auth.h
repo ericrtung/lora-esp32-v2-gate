@@ -8,7 +8,7 @@
 enum { AUTH_SESSION_HEX = 64, AUTH_TOKEN_CHARS = 3 + 64, AUTH_PASSWORD_MIN = 10,
        AUTH_PASSWORD_MAX = 64 };
 
-typedef enum { AUTH_OK, AUTH_DENIED, AUTH_LOCKED, AUTH_NO_PASSWORD } auth_result_t;
+typedef enum { AUTH_OK, AUTH_DENIED, AUTH_LOCKED, AUTH_NO_PASSWORD, AUTH_ERROR } auth_result_t;
 
 esp_err_t auth_init(void);
 bool auth_has_password(void);
@@ -20,5 +20,5 @@ esp_err_t auth_new_token(char out[AUTH_TOKEN_CHARS + 1]);
 auth_result_t auth_login(const char *password, char session[AUTH_SESSION_HEX + 1],
                          uint32_t *retry_after);
 bool auth_check_session(const char *session);
-void auth_end_session(const char *session);
+esp_err_t auth_end_session(const char *session);
 bool auth_check_token(const char *token);
