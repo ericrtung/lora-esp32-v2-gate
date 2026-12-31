@@ -63,11 +63,16 @@ need an <code>Origin</code> header.</p>
 <h2>4. Messages</h2>
 <ul>
 <li><code>payload</code> is any JSON value. It is minified before sending; the minified size limit is
-<strong>177 bytes</strong> for public and <strong>205 bytes</strong> for direct messages (see <code>self.limits</code>).
+<strong>512 UTF-8 bytes</strong> in either channel (see <code>self.limits</code>).
 The dashboard sends chat text as <code>{"text":"..."}</code>.</li>
 <li><strong>Public</strong> messages are signed (ECDSA P-256) and readable by every radio in range.</li>
 <li><strong>Direct</strong> messages are encrypted with AES-256-GCM using a key derived from ECDH between the two devices,
-and are retried until an authenticated ACK arrives.</li>
+and retried up to the attempt limit if an authenticated ACK is missing.</li>
+<li>Payloads larger than 177 bytes public or 205 bytes direct require upgraded receivers.
+They use multiple LoRa packets but have one message ID and are shown only after reassembly.
+Public messages have no ACK. A direct recipient can report partial progress so the sender retries only
+missing fragments. Without a report, or on the final attempt, the sender retries the full message.
+Only the final ACK marks a complete message as delivered.</li>
 <li>Outgoing <code>state</code>: <code>queued</code> &rarr; <code>sent</code> (public, or direct awaiting ACK) &rarr;
 <code>delivered</code> (direct, ACKed) or <code>failed</code>. Incoming messages have <code>state</code> <code>received</code>.</li>
 <li>Peer ids are 16 hex characters (first 8 bytes of SHA-256 of the peer's signing key). Peers are learned from signed beacons and pinned on first contact.</li>

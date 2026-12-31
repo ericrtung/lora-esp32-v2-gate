@@ -14,6 +14,7 @@
 #include "jsonutil.h"
 #include "mbedtls/platform_util.h"
 #include "mesh.h"
+#include "mesh_fragments.h"
 
 #define MAX_BODY 2048
 #define SESSION_COOKIE "lg_session"
@@ -437,8 +438,7 @@ static esp_err_t post_message(httpd_req_t *req, const char *body, size_t len)
     }
     case ESP_ERR_INVALID_SIZE: {
         char message[96];
-        snprintf(message, sizeof(message), "Minified payload exceeds %d bytes",
-                 is_public ? MESH_PUBLIC_MAX : MESH_DIRECT_MAX);
+        snprintf(message, sizeof(message), "Minified payload exceeds %d bytes", MESH_PAYLOAD_MAX);
         return send_error(req, "413 Content Too Large", "oversize", message);
     }
     case ESP_ERR_INVALID_ARG:

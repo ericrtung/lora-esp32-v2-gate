@@ -8,12 +8,7 @@
 #include "identity.h"
 #include "jsonutil.h"
 
-enum {
-    MESH_NAME_MAX = 32,
-    // Largest minified JSON payloads that fit one 255-byte LoRa packet with security overhead.
-    MESH_PUBLIC_MAX = 255 - 10 - 4 - IDENTITY_SIG_LEN,
-    MESH_DIRECT_MAX = 255 - 10 - 8 - 4 - 12 - 16,
-};
+enum { MESH_NAME_MAX = 32 };
 
 typedef void (*mesh_changed_cb_t)(void);
 

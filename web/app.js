@@ -785,7 +785,7 @@ function renderLog() {
   }
   for (const [i, e] of st.log.entries()) {
     const peer = peerById(e.peer);
-    const message = e.type === 'public' ? messages.get(e.message_id) : undefined;
+    const message = e.type === 'public' || e.type === 'public_fragment' ? messages.get(e.message_id) : undefined;
     const matching = message && (e.dir === 'rx' ? message.direction === 'in' : message.direction === 'out');
     const detailId = 'log-message-' + e.message_id + '-' + e.at_ms;
     const detail = matching ? el('details', { id: detailId, class: 'log-message', open: openMessages.has(detailId) },

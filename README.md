@@ -42,6 +42,7 @@ Then use the Makefile, or PlatformIO directly (`pio run`, `pio run -t upload`,
 
 ```sh
 make build      # compile
+make test       # host-side mesh fragment tests
 make flash      # compile, upload and open the serial monitor
 make monitor    # serial monitor at 115200 baud (Ctrl+C exits)
 ```
@@ -81,15 +82,17 @@ with the `TLS SHA-256` line from `make status`.
 - **Messages:** a Public channel plus one direct channel per peer, with unread
   badges and delivery state (queued, sent, delivered, failed). Choose *Text*
   (sent as `{"text": "..."}`) or *JSON* (any JSON value) in the row below
-  the message box. The counter next to **Send** shows the minified size
-  against the limit: 177 bytes public, 205 bytes direct.
+  the message box. The counter next to **Send** measures minified JSON in
+  UTF-8 bytes, including the text wrapper, against a 512-byte limit in both
+  channels (up to 501 plain, unescaped ASCII characters in Text mode).
 - **Peers:** names, IDs, full fingerprints, last heard, signal strength,
   verification and forget. Peer keys are pinned the first time a valid beacon
   is heard. Mark a peer verified only after comparing its fingerprint with that
   device's own `status` output or dashboard. Duplicate names are flagged.
 - **Radio log:** recent packets and counters. Expand **Message** to read the
   payload of a queued or accepted public message still in history. Direct and
-  other packets show metadata only.
+  other packets show metadata only. For long messages, the receiver log shows
+  progress such as `2 of 3 received`; the chat shows only complete messages.
 - **Device and API:** rename, identity, network, TLS pin and system
   information; curl examples and a link to the API documentation.
 - **Notifications:** optional browser notifications and an unread count in the
@@ -135,6 +138,14 @@ US 915 MHz band: 915.0 MHz, 500 kHz bandwidth, SF9, CR 4/5, sync word 0x12,
 listen-before-talk and are limited to a 10% duty cycle. Receivers sleep between
 20 ms channel-activity checks. Every board should run the same firmware: older
 transmitters using an 8-symbol preamble may be missed by a duty-cycled receiver.
+Public payloads above 177 bytes and direct payloads above 205 bytes use up to
+three LoRa packets and require upgraded receivers. Short messages keep the
+existing packet format. Long messages take more airtime and aren't shown until
+all fragments arrive. Public is best-effort; `sent` means all packets left the
+sender. A direct receiver can report which fragments it has, so the sender
+retries only the missing parts. Without that report, or on the final attempt,
+the sender retries the whole message. `delivered` means the receiver accepted
+the complete payload.
 The Wi-Fi station uses minimum modem sleep to preserve dashboard responsiveness.
 Radio settings are in `src/radio.h`. You are responsible for making sure your
 antenna, power and channel use comply with local regulations. Do not transmit

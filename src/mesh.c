@@ -14,19 +14,33 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mbedtls/platform_util.h"
+#include "mesh_fragments.h"
 #include "nvs.h"
 #include "radio.h"
 
 enum {
     VERSION = 1,
     TYPE_BEACON = 1, TYPE_PUBLIC = 2, TYPE_DIRECT = 3, TYPE_ACK = 4,
+    TYPE_PUBLIC_FRAGMENT = 5, TYPE_DIRECT_FRAGMENT = 6, TYPE_FRAGMENT_ACK = 7,
+    TYPE_FRAGMENT_STATUS = 8,
     HDR = 2 + IDENTITY_ID_LEN,
     NONCE_LEN = 12, TAG_LEN = 16,
+    PUBLIC_PREFIX = HDR + 4, DIRECT_PREFIX = HDR + IDENTITY_ID_LEN + 4,
+    PUBLIC_FRAME_MAX = RADIO_MAX_PACKET - PUBLIC_PREFIX - IDENTITY_SIG_LEN,
+    DIRECT_FRAME_MAX = RADIO_MAX_PACKET - DIRECT_PREFIX - NONCE_LEN - TAG_LEN,
+    PUBLIC_FRAGMENT_MAX = PUBLIC_FRAME_MAX - FRAGMENT_HEADER,
+    DIRECT_FRAGMENT_MAX = DIRECT_FRAME_MAX - FRAGMENT_HEADER,
     BEACON_REQUEST = 1,
     MAX_PEERS = 16, MAX_MESSAGES = 32, MAX_LOG = 24, MAX_PENDING = 4, MAX_ATTEMPTS = 4,
+    MAX_ASSEMBLIES = 6, MAX_PEER_ASSEMBLIES = 4,
+    FRAGMENT_TTL_MS = 120 * 1000,
+    FRAGMENT_STATUS_IDLE_MS = 1200,
     PEER_ACTIVE_MS = 15 * 60 * 1000,
     BEACON_PERIOD_MS = 120 * 1000,
 };
+
+_Static_assert(MAX_FRAGMENTS * PUBLIC_FRAGMENT_MAX >= MESH_PAYLOAD_MAX &&
+               MAX_FRAGMENTS * DIRECT_FRAGMENT_MAX >= MESH_PAYLOAD_MAX, "Fragment budget");
 
 typedef enum { MSG_RECEIVED, MSG_QUEUED, MSG_SENT, MSG_ACKED, MSG_FAILED } msg_state_t;
 typedef enum { REPLAY_FRESH, REPLAY_DUPLICATE, REPLAY_REJECT } replay_t;
@@ -53,6 +67,7 @@ typedef struct {
     bool have_seq;
     uint32_t max_seq;
     uint32_t window;
+    uint32_t fragment_receipts;
     uint32_t heard;
     unsigned unread;
 } peer_t;
@@ -70,7 +85,7 @@ typedef struct {
     int16_t rssi;
     float snr;
     uint16_t len;
-    char payload[MESH_DIRECT_MAX + 1];
+    char payload[MESH_PAYLOAD_MAX + 1];
 } message_t;
 
 typedef struct {
@@ -87,16 +102,35 @@ typedef struct {
 } log_entry_t;
 
 typedef struct {
+    uint8_t len;
+    uint8_t data[RADIO_MAX_PACKET];
+} frame_t;
+
+typedef struct {
     bool used;
     bool in_radio;
+    bool direct;
     uint32_t message_id;
     uint8_t peer[IDENTITY_ID_LEN];
     uint32_t seq;
     uint8_t attempts;
+    uint8_t count;
+    uint8_t index;
+    uint8_t remaining;
+    uint8_t reported;
     int64_t next_ms;
-    uint8_t len;
-    uint8_t frame[RADIO_MAX_PACKET];
+    int64_t expires_ms;
+    frame_t frames[MAX_FRAGMENTS];
 } pending_t;
+
+typedef struct {
+    peer_t *peer;
+    uint32_t seq;
+    bool direct;
+    int64_t expires_ms;
+    int64_t status_due_ms;
+    fragments_t parts;
+} assembly_t;
 
 typedef struct {
     uint8_t len;
@@ -118,6 +152,7 @@ static size_t message_head, message_count;
 static log_entry_t radio_log[MAX_LOG];
 static size_t log_head, log_count;
 static pending_t pending[MAX_PENDING];
+static assembly_t assemblies[MAX_ASSEMBLIES];
 
 static uint32_t next_message_id = 1;
 static uint32_t version = 1;
@@ -232,6 +267,15 @@ static void save_peer(const peer_t *peer)
     }
 }
 
+static void clear_assemblies(const peer_t *peer)
+{
+    for (size_t i = 0; i < MAX_ASSEMBLIES; ++i) {
+        if (assemblies[i].peer == peer) {
+            mbedtls_platform_zeroize(&assemblies[i], sizeof(assemblies[i]));
+        }
+    }
+}
+
 static void erase_peer(peer_t *peer)
 {
     char key[8];
@@ -242,6 +286,7 @@ static void erase_peer(peer_t *peer)
         nvs_commit(nvs);
         nvs_close(nvs);
     }
+    clear_assemblies(peer);
     mbedtls_platform_zeroize(peer, sizeof(*peer));
 }
 
@@ -299,18 +344,23 @@ static replay_t replay_check(const peer_t *peer, uint32_t seq)
     return peer->window & (1u << diff) ? REPLAY_DUPLICATE : REPLAY_FRESH;
 }
 
-static void replay_commit(peer_t *peer, uint32_t seq)
+static void replay_commit(peer_t *peer, uint32_t seq, bool fragment_receipt)
 {
     if (!peer->have_seq) {
         peer->have_seq = true;
         peer->max_seq = seq;
-        peer->window = 1;
+        peer->window = 0;
+        peer->fragment_receipts = 0;
     } else if (seq > peer->max_seq) {
         uint32_t shift = seq - peer->max_seq;
-        peer->window = shift >= 32 ? 1 : peer->window << shift | 1;
+        peer->window = shift >= 32 ? 0 : peer->window << shift;
+        peer->fragment_receipts = shift >= 32 ? 0 : peer->fragment_receipts << shift;
         peer->max_seq = seq;
-    } else {
-        peer->window |= 1u << (peer->max_seq - seq);
+    }
+    uint32_t bit = 1u << (peer->max_seq - seq);
+    peer->window |= bit;
+    if (fragment_receipt) {
+        peer->fragment_receipts |= bit;
     }
     if ((seq >> 16) > peer->rec.epoch) {
         peer->rec.epoch = seq >> 16;
@@ -393,21 +443,31 @@ static void send_beacon(bool request)
             request ? "discovery request" : "beacon");
 }
 
-static void send_ack(peer_t *peer, uint32_t seq)
+static void send_receipt(peer_t *peer, uint32_t seq, uint8_t type, uint8_t received)
 {
-    uint8_t frame[HDR + IDENTITY_ID_LEN + 4 + TAG_LEN], mac[32];
+    uint8_t frame[DIRECT_PREFIX + 1 + TAG_LEN], mac[32];
     frame[0] = VERSION;
-    frame[1] = TYPE_ACK;
+    frame[1] = type;
     memcpy(frame + 2, self->id, IDENTITY_ID_LEN);
     memcpy(frame + HDR, peer->rec.id, IDENTITY_ID_LEN);
     put32(frame + HDR + IDENTITY_ID_LEN, seq);
-    size_t n = HDR + IDENTITY_ID_LEN + 4;
+    size_t n = DIRECT_PREFIX;
+    if (type == TYPE_FRAGMENT_STATUS) {
+        frame[n++] = received;
+    }
     if (crypto_hmac_sha256(peer->ack_key, 32, frame, n, mac) != PSA_SUCCESS) {
+        add_log(true, type, peer->rec.id, n + TAG_LEN, 0, 0, "receipt failed");
         return;
     }
     memcpy(frame + n, mac, TAG_LEN);
-    bool queued = radio_send(frame, sizeof(frame), 0);
-    add_log(true, TYPE_ACK, peer->rec.id, sizeof(frame), 0, 0, queued ? "ack" : "queue full");
+    bool queued = radio_send(frame, n + TAG_LEN, 0);
+    const char *note = type == TYPE_FRAGMENT_STATUS ? "missing parts requested" : "ack";
+    add_log(true, type, peer->rec.id, n + TAG_LEN, 0, 0, queued ? note : "queue full");
+}
+
+static void send_ack(peer_t *peer, uint32_t seq, bool fragmented)
+{
+    send_receipt(peer, seq, fragmented ? TYPE_FRAGMENT_ACK : TYPE_ACK, 0);
 }
 
 static peer_t *pin_peer(const uint8_t *id, const uint8_t *sign_pub, const uint8_t *enc_pub,
@@ -500,6 +560,7 @@ static void handle_beacon(const uint8_t *f, size_t len, int rssi, float snr)
     bool was_active = peer->last_seen_ms >= 0 && now_ms() - peer->last_seen_ms < PEER_ACTIVE_MS;
     bool dirty = false;
     if (memcmp(peer->rec.enc_pub, enc_pub, IDENTITY_PUB_LEN) != 0) {
+        clear_assemblies(peer);
         memcpy(peer->rec.enc_pub, enc_pub, IDENTITY_PUB_LEN);
         mbedtls_platform_zeroize(peer->aead_key, sizeof(peer->aead_key));
         mbedtls_platform_zeroize(peer->ack_key, sizeof(peer->ack_key));
@@ -511,7 +572,7 @@ static void handle_beacon(const uint8_t *f, size_t len, int rssi, float snr)
         memcpy(peer->rec.name, name, name_len);
         dirty = true;
     }
-    replay_commit(peer, seq);
+    replay_commit(peer, seq, false);
     if (dirty && !is_new) {
         save_peer(peer);
     }
@@ -531,16 +592,136 @@ static bool accept_payload(const uint8_t *data, size_t len, char *out, size_t ca
     return json_minify((const char *)data, len, out, cap, out_len) && *out_len == len;
 }
 
-static void count_heard(void)
+static uint32_t record_received(peer_t *peer, bool direct, bool fragmented, uint32_t seq,
+                                const char *json, size_t len, int rssi, float snr)
 {
+    replay_commit(peer, seq, direct && fragmented);
+    touch_peer(peer, rssi, snr);
+    message_t *m = add_message(direct, false, peer->rec.id, seq, json, len);
+    m->rssi = rssi;
+    m->snr = snr;
+    ++peer->heard;
+    if (direct) {
+        ++peer->unread;
+        send_ack(peer, seq, fragmented);
+    } else {
+        ++public_unread;
+    }
     ++heard;
+    return m->id;
+}
+
+static void expire_assemblies(int64_t now)
+{
+    for (size_t i = 0; i < MAX_ASSEMBLIES; ++i) {
+        if (assemblies[i].peer && assemblies[i].expires_ms <= now) {
+            mbedtls_platform_zeroize(&assemblies[i], sizeof(assemblies[i]));
+        }
+    }
+}
+
+static void service_fragment_status(int64_t now)
+{
+    for (size_t i = 0; i < MAX_ASSEMBLIES; ++i) {
+        assembly_t *a = &assemblies[i];
+        if (a->peer && a->status_due_ms && now >= a->status_due_ms) {
+            a->status_due_ms = 0;
+            send_receipt(a->peer, a->seq, TYPE_FRAGMENT_STATUS, a->parts.received);
+        }
+    }
+}
+
+static assembly_t *find_assembly(peer_t *peer, bool direct, uint32_t seq, int64_t now)
+{
+    assembly_t *slot = NULL;
+    unsigned active = 0;
+    for (size_t i = 0; i < MAX_ASSEMBLIES; ++i) {
+        assembly_t *a = &assemblies[i];
+        if (a->peer == peer) {
+            if (a->seq == seq) {
+                return a->direct == direct ? a : NULL;
+            }
+            ++active;
+        } else if (!a->peer && !slot) {
+            slot = a;
+        }
+    }
+    if (!slot || active >= MAX_PEER_ASSEMBLIES) {
+        return NULL;
+    }
+    slot->peer = peer;
+    slot->direct = direct;
+    slot->seq = seq;
+    slot->expires_ms = now + FRAGMENT_TTL_MS;
+    return slot;
+}
+
+static bool handle_fragment(peer_t *peer, const uint8_t *frame, size_t frame_len,
+                            const uint8_t *data, size_t len, int rssi, float snr)
+{
+    const uint8_t type = frame[1];
+    bool direct = type == TYPE_DIRECT_FRAGMENT;
+    size_t prefix = direct ? DIRECT_PREFIX : PUBLIC_PREFIX;
+    uint32_t seq = get32(frame + prefix - 4);
+    unsigned index = frame[prefix], count = frame[prefix + 1];
+    size_t capacity = direct ? DIRECT_FRAGMENT_MAX : PUBLIC_FRAGMENT_MAX;
+    const char *note;
+    char progress[sizeof(radio_log[0].note)];
+    uint32_t id = 0;
+    replay_t replay = replay_check(peer, seq);
+    if (!fragment_valid(capacity, index, count, len)) {
+        note = "malformed fragment";
+    } else if (replay != REPLAY_FRESH) {
+        note = "replay";
+        // Only a completed direct message can recover a lost receipt.
+        if (direct && replay == REPLAY_DUPLICATE && index + 1 == count &&
+            (peer->fragment_receipts & (1u << (peer->max_seq - seq)))) {
+            touch_peer(peer, rssi, snr);
+            send_ack(peer, seq, true);
+            note = "duplicate";
+        }
+    } else {
+        int64_t now = now_ms();
+        expire_assemblies(now);
+        assembly_t *a = find_assembly(peer, direct, seq, now);
+        if (!a) {
+            note = "reassembly unavailable";
+        } else if (!fragment_add(&a->parts, capacity, index, count, data, len)) {
+            note = "conflicting fragment";
+        } else if (!fragments_complete(&a->parts)) {
+            snprintf(progress, sizeof(progress), "%u of %u received",
+                     (unsigned)__builtin_popcount(a->parts.received), a->parts.count);
+            note = progress;
+            if (direct) {
+                a->status_due_ms = now + FRAGMENT_STATUS_IDLE_MS;
+            }
+        } else {
+            char json[MESH_PAYLOAD_MAX];
+            size_t json_len;
+            if (accept_payload(a->parts.data, a->parts.len, json, sizeof(json), &json_len)) {
+                id = record_received(peer, direct, true, seq, json, json_len, rssi, snr);
+                snprintf(progress, sizeof(progress), "accepted (%u of %u)", a->parts.count,
+                         a->parts.count);
+                note = progress;
+            } else {
+                note = "invalid json";
+            }
+            mbedtls_platform_zeroize(json, sizeof(json));
+            mbedtls_platform_zeroize(a, sizeof(*a));
+        }
+    }
+    add_log_entry(false, type, peer->rec.id, frame_len, rssi, snr, note, direct ? 0 : id);
+    return id != 0;
 }
 
 static bool handle_public(const uint8_t *f, size_t len, int rssi, float snr)
 {
     const uint8_t *src = f + 2;
-    if (len < HDR + 4 + 1 + IDENTITY_SIG_LEN) {
-        add_log(false, TYPE_PUBLIC, src, len, rssi, snr, "malformed");
+    const uint8_t type = f[1];
+    bool fragmented = type == TYPE_PUBLIC_FRAGMENT;
+    size_t prefix = PUBLIC_PREFIX + (fragmented ? FRAGMENT_HEADER : 0);
+    if (len < prefix + 1 + IDENTITY_SIG_LEN) {
+        add_log(false, type, src, len, rssi, snr, "malformed");
         return false;
     }
     xSemaphoreTakeRecursive(lock, portMAX_DELAY);
@@ -549,7 +730,7 @@ static bool handle_public(const uint8_t *f, size_t len, int rssi, float snr)
     if (peer) {
         memcpy(sign_pub, peer->rec.sign_pub, sizeof(sign_pub));
     } else {
-        add_log(false, TYPE_PUBLIC, src, len, rssi, snr, "unknown sender");
+        add_log(false, type, src, len, rssi, snr, "unknown sender");
         request_unknown();
     }
     xSemaphoreGiveRecursive(lock);
@@ -558,35 +739,30 @@ static bool handle_public(const uint8_t *f, size_t len, int rssi, float snr)
     }
     if (!identity_verify(sign_pub, f, len - IDENTITY_SIG_LEN, f + len - IDENTITY_SIG_LEN)) {
         xSemaphoreTakeRecursive(lock, portMAX_DELAY);
-        add_log(false, TYPE_PUBLIC, src, len, rssi, snr, "bad signature");
+        add_log(false, type, src, len, rssi, snr, "bad signature");
         xSemaphoreGiveRecursive(lock);
         return false;
     }
     uint32_t seq = get32(f + HDR);
-    const uint8_t *payload = f + HDR + 4;
-    size_t payload_len = len - HDR - 4 - IDENTITY_SIG_LEN;
-    char json[MESH_DIRECT_MAX + 1];
+    const uint8_t *payload = f + prefix;
+    size_t payload_len = len - prefix - IDENTITY_SIG_LEN;
+    char json[PUBLIC_FRAME_MAX];
     size_t json_len;
     bool counted = false;
     xSemaphoreTakeRecursive(lock, portMAX_DELAY);
     peer = find_peer(src);
     if (!peer) {
-        add_log(false, TYPE_PUBLIC, src, len, rssi, snr, "unknown sender");
+        add_log(false, type, src, len, rssi, snr, "unknown sender");
+    } else if (fragmented) {
+        counted = handle_fragment(peer, f, len, payload, payload_len, rssi, snr);
     } else if (replay_check(peer, seq) != REPLAY_FRESH) {
         add_log(false, TYPE_PUBLIC, src, len, rssi, snr, "replay");
     } else if (!accept_payload(payload, payload_len, json, sizeof(json), &json_len)) {
         add_log(false, TYPE_PUBLIC, src, len, rssi, snr, "invalid json");
     } else {
-        replay_commit(peer, seq);
-        touch_peer(peer, rssi, snr);
-        message_t *m = add_message(false, false, src, seq, json, json_len);
-        m->rssi = rssi;
-        m->snr = snr;
-        ++peer->heard;
-        ++public_unread;
-        count_heard();
+        uint32_t id = record_received(peer, false, false, seq, json, json_len, rssi, snr);
         counted = true;
-        add_log_entry(false, TYPE_PUBLIC, src, len, rssi, snr, "accepted", m->id);
+        add_log_entry(false, TYPE_PUBLIC, src, len, rssi, snr, "accepted", id);
     }
     xSemaphoreGiveRecursive(lock);
     return counted;
@@ -619,19 +795,21 @@ static psa_status_t aead(bool encrypt, const uint8_t key[32], const uint8_t *non
 static bool handle_direct(const uint8_t *f, size_t len, int rssi, float snr)
 {
     const uint8_t *src = f + 2;
-    const size_t aad_len = HDR + IDENTITY_ID_LEN + 4;
+    const uint8_t type = f[1];
+    bool fragmented = type == TYPE_DIRECT_FRAGMENT;
+    const size_t aad_len = DIRECT_PREFIX + (fragmented ? FRAGMENT_HEADER : 0);
     if (len < aad_len + NONCE_LEN + 1 + TAG_LEN) {
-        add_log(false, TYPE_DIRECT, src, len, rssi, snr, "malformed");
+        add_log(false, type, src, len, rssi, snr, "malformed");
         return false;
     }
     if (memcmp(f + HDR, self->id, IDENTITY_ID_LEN) != 0) {
         xSemaphoreTakeRecursive(lock, portMAX_DELAY);
-        add_log(false, TYPE_DIRECT, src, len, rssi, snr, "for another device");
+        add_log(false, type, src, len, rssi, snr, "for another device");
         xSemaphoreGiveRecursive(lock);
         return false;
     }
     uint32_t seq = get32(f + HDR + IDENTITY_ID_LEN);
-    uint8_t plain[MESH_DIRECT_MAX];
+    uint8_t plain[DIRECT_FRAME_MAX];
     size_t plain_len = 0;
     bool counted = false;
 
@@ -648,46 +826,44 @@ static bool handle_direct(const uint8_t *f, size_t len, int rssi, float snr)
     } else if (aead(false, peer->aead_key, f + aad_len, f, aad_len, f + aad_len + NONCE_LEN,
                     len - aad_len - NONCE_LEN, plain, sizeof(plain), &plain_len) != PSA_SUCCESS) {
         note = "bad tag";
+    } else if (fragmented) {
+        counted = handle_fragment(peer, f, len, plain, plain_len, rssi, snr);
     } else if (replay_check(peer, seq) == REPLAY_DUPLICATE) {
         touch_peer(peer, rssi, snr);
         note = "duplicate";
-        send_ack(peer, seq);
+        send_ack(peer, seq, false);
     } else {
-        char json[MESH_DIRECT_MAX + 1];
+        char json[DIRECT_FRAME_MAX];
         size_t json_len;
         if (!accept_payload(plain, plain_len, json, sizeof(json), &json_len)) {
             note = "invalid json";
         } else {
-            replay_commit(peer, seq);
-            touch_peer(peer, rssi, snr);
-            message_t *m = add_message(true, false, src, seq, json, json_len);
-            m->rssi = rssi;
-            m->snr = snr;
-            ++peer->heard;
-            ++peer->unread;
-            count_heard();
+            record_received(peer, true, false, seq, json, json_len, rssi, snr);
             counted = true;
             note = "accepted";
-            send_ack(peer, seq);
         }
     }
-    add_log(false, TYPE_DIRECT, src, len, rssi, snr, note);
+    if (note) {
+        add_log(false, type, src, len, rssi, snr, note);
+    }
     xSemaphoreGiveRecursive(lock);
     mbedtls_platform_zeroize(plain, sizeof(plain));
     return counted;
 }
 
-static void handle_ack(const uint8_t *f, size_t len, int rssi, float snr)
+static void handle_receipt(const uint8_t *f, size_t len, int rssi, float snr)
 {
     const uint8_t *src = f + 2;
-    const size_t n = HDR + IDENTITY_ID_LEN + 4;
+    const uint8_t type = f[1];
+    bool partial = type == TYPE_FRAGMENT_STATUS;
+    const size_t n = DIRECT_PREFIX + (partial ? 1 : 0);
     if (len != n + TAG_LEN) {
-        add_log(false, TYPE_ACK, src, len, rssi, snr, "malformed");
+        add_log(false, type, src, len, rssi, snr, "malformed");
         return;
     }
     if (memcmp(f + HDR, self->id, IDENTITY_ID_LEN) != 0) {
         xSemaphoreTakeRecursive(lock, portMAX_DELAY);
-        add_log(false, TYPE_ACK, src, len, rssi, snr, "for another device");
+        add_log(false, type, src, len, rssi, snr, "for another device");
         xSemaphoreGiveRecursive(lock);
         return;
     }
@@ -705,18 +881,30 @@ static void handle_ack(const uint8_t *f, size_t len, int rssi, float snr)
         touch_peer(peer, rssi, snr);
         for (size_t i = 0; i < MAX_PENDING; ++i) {
             pending_t *p = &pending[i];
-            if (p->used && p->seq == seq && memcmp(p->peer, src, IDENTITY_ID_LEN) == 0) {
-                message_t *m = find_message(p->message_id);
-                if (m) {
-                    m->state = MSG_ACKED;
+            if (p->used && p->direct && (p->count > 1) == (type != TYPE_ACK) &&
+                p->seq == seq && memcmp(p->peer, src, IDENTITY_ID_LEN) == 0) {
+                if (partial) {
+                    uint8_t received = f[DIRECT_PREFIX];
+                    if (p->attempts && fragment_status_valid(p->count, received)) {
+                        p->reported = received;
+                        note = "missing parts reported";
+                    } else {
+                        note = "invalid fragment status";
+                    }
+                } else {
+                    message_t *m = find_message(p->message_id);
+                    if (m) {
+                        m->state = MSG_ACKED;
+                    }
+                    p->used = false;
+                    note = "delivered";
+                    changed();
                 }
-                p->used = false;
-                note = "delivered";
-                changed();
+                break;
             }
         }
     }
-    add_log(false, TYPE_ACK, src, len, rssi, snr, note);
+    add_log(false, type, src, len, rssi, snr, note);
     xSemaphoreGiveRecursive(lock);
 }
 
@@ -742,13 +930,17 @@ static void handle_packet(const rx_item_t *item)
         handle_beacon(f, item->len, item->rssi, item->snr);
         break;
     case TYPE_PUBLIC:
+    case TYPE_PUBLIC_FRAGMENT:
         counted = handle_public(f, item->len, item->rssi, item->snr);
         break;
     case TYPE_DIRECT:
+    case TYPE_DIRECT_FRAGMENT:
         counted = handle_direct(f, item->len, item->rssi, item->snr);
         break;
     case TYPE_ACK:
-        handle_ack(f, item->len, item->rssi, item->snr);
+    case TYPE_FRAGMENT_ACK:
+    case TYPE_FRAGMENT_STATUS:
+        handle_receipt(f, item->len, item->rssi, item->snr);
         break;
     default:
         xSemaphoreTakeRecursive(lock, portMAX_DELAY);
@@ -769,6 +961,15 @@ static void on_rx(const uint8_t *data, size_t len, int rssi, float snr)
     }
 }
 
+static void fail_pending(pending_t *p, message_t *m, const frame_t *frame, const char *note)
+{
+    if (m) {
+        m->state = MSG_FAILED;
+    }
+    p->used = false;
+    add_log(true, frame->data[1], p->direct ? p->peer : NULL, frame->len, 0, 0, note);
+}
+
 static void on_tx(uint32_t cookie, bool sent)
 {
     if (cookie == 0) {
@@ -780,15 +981,29 @@ static void on_tx(uint32_t cookie, bool sent)
     for (size_t i = 0; i < MAX_PENDING; ++i) {
         if (pending[i].used && pending[i].message_id == cookie) {
             p = &pending[i];
+            break;
         }
     }
     if (p) {
         p->in_radio = false;
-        // Wait for the ACK, backing off on each attempt.
-        p->next_ms = now_ms() + 2500LL * p->attempts + esp_random() % 1000;
-    }
-    if (m && m->state == MSG_QUEUED) {
-        m->state = sent ? MSG_SENT : (p ? MSG_QUEUED : MSG_FAILED);
+        if (!sent && !p->direct) {
+            fail_pending(p, m, &p->frames[p->index], "tx dropped");
+        } else {
+            p->remaining = sent ? p->remaining & ~(1u << p->index) : 0;
+            if (!p->remaining) {
+                if (sent && m && m->state == MSG_QUEUED) {
+                    m->state = MSG_SENT;
+                }
+                if (p->direct) {
+                    // Start the receipt wait after the batch, not after its first fragment.
+                    p->next_ms = now_ms() + 2500LL * p->attempts + esp_random() % 1000;
+                } else {
+                    p->used = false;
+                }
+            }
+        }
+    } else if (m && m->state == MSG_QUEUED) {
+        m->state = sent ? MSG_SENT : MSG_FAILED;
     }
     changed();
     xSemaphoreGiveRecursive(lock);
@@ -796,30 +1011,53 @@ static void on_tx(uint32_t cookie, bool sent)
 
 static void service_pending(void)
 {
+    int64_t now = now_ms();
     for (size_t i = 0; i < MAX_PENDING; ++i) {
         pending_t *p = &pending[i];
-        if (!p->used || p->in_radio || now_ms() < p->next_ms) {
+        if (!p->used || p->in_radio) {
             continue;
         }
         message_t *m = find_message(p->message_id);
-        if (p->attempts >= MAX_ATTEMPTS) {
-            if (m) {
-                m->state = MSG_FAILED;
-            }
-            p->used = false;
-            add_log(true, TYPE_DIRECT, p->peer, p->len, 0, 0, "no ack; failed");
+        if (p->expires_ms && now >= p->expires_ms) {
+            fail_pending(p, m, &p->frames[0], "tx expired");
             continue;
         }
-        if (radio_send(p->frame, p->len, p->message_id)) {
-            ++p->attempts;
+        if (now < p->next_ms) {
+            continue;
+        }
+        bool new_round = !p->remaining;
+        if (new_round && p->attempts >= MAX_ATTEMPTS) {
+            fail_pending(p, m, &p->frames[0], "no ack; failed");
+            continue;
+        }
+        // A full final attempt can recover if the receiver lost its partial assembly.
+        bool last_attempt = p->attempts + 1 == MAX_ATTEMPTS;
+        uint8_t remaining = new_round ? fragment_retry_mask(p->count, p->reported, last_attempt) :
+                                       p->remaining;
+        unsigned index = __builtin_ctz((unsigned)remaining);
+        const frame_t *f = &p->frames[index];
+        if (radio_send(f->data, f->len, p->message_id)) {
+            p->index = index;
+            p->remaining = remaining;
+            if (new_round) {
+                ++p->attempts;
+                p->reported = 0;
+            }
             p->in_radio = true;
             if (m) {
                 m->attempts = p->attempts;
             }
-            add_log(true, TYPE_DIRECT, p->peer, p->len, 0, 0,
-                    p->attempts > 1 ? "retry" : "direct");
+            const char *note = p->attempts > 1 ? "retry" : "direct";
+            char progress[sizeof(radio_log[0].note)];
+            if (p->count > 1) {
+                snprintf(progress, sizeof(progress), "%s %u/%u",
+                         p->attempts > 1 ? "retry part" : "part", index + 1, p->count);
+                note = progress;
+            }
+            add_log_entry(true, f->data[1], p->direct ? p->peer : NULL, f->len, 0, 0, note,
+                          !p->direct && index == 0 ? p->message_id : 0);
         } else {
-            p->next_ms = now_ms() + 500;
+            p->next_ms = now + 500;
         }
     }
 }
@@ -832,6 +1070,8 @@ static void mesh_task(void *arg)
             handle_packet(&item);
         }
         xSemaphoreTakeRecursive(lock, portMAX_DELAY);
+        int64_t now = now_ms();
+        expire_assemblies(now);
         if (radio_ok && now_ms() >= beacon_due_ms) {
             bool request = beacon_request;
             beacon_due_ms = now_ms() + BEACON_PERIOD_MS + esp_random() % 30000;
@@ -839,6 +1079,7 @@ static void mesh_task(void *arg)
             send_beacon(request);
         }
         if (radio_ok) {
+            service_fragment_status(now);
             service_pending();
         }
         xSemaphoreGiveRecursive(lock);
@@ -899,24 +1140,63 @@ esp_err_t mesh_init(const device_identity_t *identity, const char *name,
     return xTaskCreate(mesh_task, "mesh", 8192, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
+static esp_err_t encode_message_frame(frame_t *out, const peer_t *peer, uint32_t seq,
+                                      unsigned index, unsigned count, const char *payload, size_t len)
+{
+    uint8_t *frame = out->data;
+    bool fragmented = count > 1;
+    frame[0] = VERSION;
+    frame[1] = peer ? (fragmented ? TYPE_DIRECT_FRAGMENT : TYPE_DIRECT) :
+                       (fragmented ? TYPE_PUBLIC_FRAGMENT : TYPE_PUBLIC);
+    memcpy(frame + 2, self->id, IDENTITY_ID_LEN);
+    size_t prefix = peer ? DIRECT_PREFIX : PUBLIC_PREFIX;
+    if (peer) {
+        memcpy(frame + HDR, peer->rec.id, IDENTITY_ID_LEN);
+    }
+    put32(frame + prefix - 4, seq);
+    if (fragmented) {
+        frame[prefix++] = index;
+        frame[prefix++] = count;
+    }
+    if (!peer) {
+        memcpy(frame + prefix, payload, len);
+        size_t n = prefix + len;
+        esp_err_t err = identity_sign(self, frame, n, frame + n);
+        if (err == ESP_OK) {
+            out->len = n + IDENTITY_SIG_LEN;
+        }
+        return err;
+    }
+
+    uint8_t *nonce = frame + prefix;
+    esp_fill_random(nonce, NONCE_LEN);
+    size_t out_len;
+    size_t offset = prefix + NONCE_LEN;
+    if (aead(true, peer->aead_key, nonce, frame, prefix, (const uint8_t *)payload, len,
+             frame + offset, sizeof(out->data) - offset, &out_len) != PSA_SUCCESS) {
+        return ESP_FAIL;
+    }
+    out->len = offset + out_len;
+    return ESP_OK;
+}
+
 esp_err_t mesh_send(const char *peer_hex, const char *json, size_t len, uint32_t *message_id)
 {
-    char payload[MESH_DIRECT_MAX + 1];
+    char payload[MESH_PAYLOAD_MAX];
     size_t payload_len;
-    const size_t limit = peer_hex ? MESH_DIRECT_MAX : MESH_PUBLIC_MAX;
     char *minified = malloc(len ? len : 1);
     if (!minified) {
         return ESP_ERR_NO_MEM;
     }
     bool valid = json_minify(json, len, minified, len, &payload_len);
-    if (valid && payload_len <= limit) {
+    if (valid && payload_len <= sizeof(payload)) {
         memcpy(payload, minified, payload_len);
     }
     free(minified);
     if (!valid) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (payload_len > limit) {
+    if (payload_len > sizeof(payload)) {
         return ESP_ERR_INVALID_SIZE;
     }
     uint8_t dst[IDENTITY_ID_LEN];
@@ -927,27 +1207,21 @@ esp_err_t mesh_send(const char *peer_hex, const char *json, size_t len, uint32_t
         return ESP_ERR_INVALID_STATE;
     }
 
-    uint8_t frame[RADIO_MAX_PACKET];
-    frame[0] = VERSION;
-    frame[1] = peer_hex ? TYPE_DIRECT : TYPE_PUBLIC;
-    memcpy(frame + 2, self->id, IDENTITY_ID_LEN);
-    esp_err_t err = ESP_OK;
+    bool direct = peer_hex != NULL;
+    bool fragmented = payload_len > (direct ? DIRECT_FRAME_MAX : PUBLIC_FRAME_MAX);
+    esp_err_t err;
     xSemaphoreTakeRecursive(lock, portMAX_DELAY);
-    if (!peer_hex) {
+    if (!direct && !fragmented) {
+        frame_t frame;
         uint32_t seq = next_seq();
-        put32(frame + HDR, seq);
-        memcpy(frame + HDR + 4, payload, payload_len);
-        size_t n = HDR + 4 + payload_len;
-        if (identity_sign(self, frame, n, frame + n) != ESP_OK) {
-            err = ESP_FAIL;
-        } else {
-            n += IDENTITY_SIG_LEN;
+        err = encode_message_frame(&frame, NULL, seq, 0, 1, payload, payload_len);
+        if (err == ESP_OK) {
             message_t *m = add_message(false, true, self->id, seq, payload, payload_len);
-            if (radio_send(frame, n, m->id)) {
+            if (radio_send(frame.data, frame.len, m->id)) {
                 m->state = MSG_QUEUED;
                 m->attempts = 1;
                 *message_id = m->id;
-                add_log_entry(true, TYPE_PUBLIC, NULL, n, 0, 0, "public", m->id);
+                add_log_entry(true, TYPE_PUBLIC, NULL, frame.len, 0, 0, "public", m->id);
             } else {
                 m->state = MSG_FAILED;
                 err = ESP_ERR_NO_MEM;
@@ -957,37 +1231,45 @@ esp_err_t mesh_send(const char *peer_hex, const char *json, size_t len, uint32_t
         return err;
     }
 
-    peer_t *peer = find_peer(dst);
+    peer_t *peer = direct ? find_peer(dst) : NULL;
     pending_t *slot = NULL;
     for (size_t i = 0; i < MAX_PENDING && !slot; ++i) {
         if (!pending[i].used) {
             slot = &pending[i];
         }
     }
-    if (!peer) {
+    if (direct && !peer) {
         err = ESP_ERR_NOT_FOUND;
     } else if (!slot) {
         err = ESP_ERR_NO_MEM;
-    } else if (derive_keys(peer) != ESP_OK) {
+    } else if (direct && derive_keys(peer) != ESP_OK) {
         err = ESP_FAIL;
     } else {
         uint32_t seq = next_seq();
-        memcpy(frame + HDR, dst, IDENTITY_ID_LEN);
-        put32(frame + HDR + IDENTITY_ID_LEN, seq);
-        const size_t aad_len = HDR + IDENTITY_ID_LEN + 4;
-        esp_fill_random(frame + aad_len, NONCE_LEN);
-        size_t out_len;
-        if (aead(true, peer->aead_key, frame + aad_len, frame, aad_len, (const uint8_t *)payload,
-                 payload_len, frame + aad_len + NONCE_LEN,
-                 sizeof(frame) - aad_len - NONCE_LEN, &out_len) != PSA_SUCCESS) {
-            err = ESP_FAIL;
-        } else {
-            message_t *m = add_message(true, true, dst, seq, payload, payload_len);
+        size_t capacity = fragmented ? (direct ? DIRECT_FRAGMENT_MAX : PUBLIC_FRAGMENT_MAX) :
+                                       payload_len;
+        unsigned count = (payload_len + capacity - 1) / capacity;
+        *slot = (pending_t){.direct = direct, .seq = seq, .count = count,
+                            .expires_ms = fragmented ? now_ms() + FRAGMENT_TTL_MS : 0};
+        err = ESP_OK;
+        for (unsigned i = 0; i < count; ++i) {
+            size_t offset = i * capacity, part_len = payload_len - offset;
+            if (part_len > capacity) {
+                part_len = capacity;
+            }
+            err = encode_message_frame(&slot->frames[i], peer, seq, i, count,
+                                       payload + offset, part_len);
+            if (err != ESP_OK) {
+                break;
+            }
+        }
+        if (err == ESP_OK) {
+            const uint8_t *id = direct ? dst : self->id;
+            message_t *m = add_message(direct, true, id, seq, payload, payload_len);
             m->state = MSG_QUEUED;
-            *slot = (pending_t){.used = true, .message_id = m->id, .seq = seq,
-                                .len = aad_len + NONCE_LEN + out_len, .next_ms = 0};
-            memcpy(slot->peer, dst, IDENTITY_ID_LEN);
-            memcpy(slot->frame, frame, slot->len);
+            slot->used = true;
+            slot->message_id = m->id;
+            memcpy(slot->peer, id, IDENTITY_ID_LEN);
             *message_id = m->id;
             service_pending();
         }
@@ -1042,7 +1324,8 @@ static esp_err_t with_peer(const char *peer_hex, int action)
             save_peer(peer);
         } else if (action == 2) {
             for (size_t i = 0; i < MAX_PENDING; ++i) {
-                if (pending[i].used && memcmp(pending[i].peer, id, IDENTITY_ID_LEN) == 0) {
+                if (pending[i].used && pending[i].direct &&
+                    memcmp(pending[i].peer, id, IDENTITY_ID_LEN) == 0) {
                     message_t *m = find_message(pending[i].message_id);
                     if (m) {
                         m->state = MSG_FAILED;
@@ -1133,6 +1416,10 @@ static const char *type_name(uint8_t type)
     case TYPE_PUBLIC: return "public";
     case TYPE_DIRECT: return "direct";
     case TYPE_ACK: return "ack";
+    case TYPE_PUBLIC_FRAGMENT: return "public_fragment";
+    case TYPE_DIRECT_FRAGMENT: return "direct_fragment";
+    case TYPE_FRAGMENT_ACK: return "fragment_ack";
+    case TYPE_FRAGMENT_STATUS: return "fragment_status";
     default: return "unknown";
     }
 }
@@ -1234,7 +1521,7 @@ void mesh_export_self(strbuf_t *sb)
               "\"public_unread\":%u,\"radio_ready\":%s,"
               "\"limits\":{\"public\":%d,\"direct\":%d}}",
               self->fingerprint, self->fingerprint + 60, heard, public_unread,
-              radio_ok ? "true" : "false", MESH_PUBLIC_MAX, MESH_DIRECT_MAX);
+              radio_ok ? "true" : "false", MESH_PAYLOAD_MAX, MESH_PAYLOAD_MAX);
     xSemaphoreGiveRecursive(lock);
 }
 
