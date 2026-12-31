@@ -171,6 +171,7 @@ function showLogin(passwordSet, error) {
   $('device-sub').replaceChildren();
   $('thread').replaceChildren();
   $('channel-list').replaceChildren();
+  $('chat-options').open = false;
   $('history-status').textContent = '';
   $('log-body').replaceChildren();
   $('copy-status').textContent = '';
@@ -385,23 +386,42 @@ function chatStorageKey(st) {
   return 'lora-gate.chat.v1:' + st.self.id;
 }
 
+function readChat(key) {
+  const raw = localStorage.getItem(key);
+  const value = raw === null ? [] : JSON.parse(raw);
+  const { messages, clearedThrough } = Array.isArray(value)
+    ? { messages: value, clearedThrough: {} }
+    : value ?? {};
+  if (!Array.isArray(messages) ||
+      messages.some((m) => typeof m?.chatKey !== 'string' || !Number.isFinite(m.timestamp)) ||
+      !clearedThrough || typeof clearedThrough !== 'object' || Array.isArray(clearedThrough) ||
+      Object.values(clearedThrough).some((id) => !Number.isSafeInteger(id) || id < 1)) {
+    throw new Error('Invalid chat history');
+  }
+  return { raw, messages, clearedThrough };
+}
+
+function chatCutoffKey(m) {
+  return channelOf(m) + ':' + m.chatKey.split(':', 1)[0];
+}
+
+function isCleared(m, clearedThrough) {
+  return m.id <= (clearedThrough[chatCutoffKey(m)] ?? 0);
+}
+
 function syncChat(st, persist = true) {
   const status = $('history-status');
   const records = new Map(st.boot_id ? ui.chat.map((m) => [m.chatKey, m]) : []);
   const key = chatStorageKey(st);
   let saved = null;
+  let clearedThrough = {};
   let warning = '';
   if (st.boot_id) {
     try {
-      saved = localStorage.getItem(key);
-      if (saved !== null) {
-        const history = JSON.parse(saved);
-        if (!Array.isArray(history) ||
-            history.some((m) => typeof m?.chatKey !== 'string' || !Number.isFinite(m.timestamp))) {
-          throw new Error('Invalid chat history');
-        }
-        for (const m of history) records.set(m.chatKey, m);
-      }
+      const history = readChat(key);
+      saved = history.raw;
+      clearedThrough = history.clearedThrough;
+      for (const m of history.messages) records.set(m.chatKey, m);
     } catch (e) {
       warning = 'Could not load saved chat: ' + e.message;
     }
@@ -416,10 +436,13 @@ function syncChat(st, persist = true) {
     const timestamp = stored?.timestamp ?? bootStartedAt + m.at_ms;
     records.set(chatKey, { ...m, chatKey, timestamp });
   }
-  ui.chat = [...records.values()].sort((a, b) => a.timestamp - b.timestamp);
+  ui.chat = [...records.values()].filter((m) => !isCleared(m, clearedThrough))
+    .sort((a, b) => a.timestamp - b.timestamp);
   if (persist && !warning) {
     try {
-      const next = JSON.stringify(ui.chat);
+      const next = JSON.stringify(Object.keys(clearedThrough).length
+        ? { messages: ui.chat, clearedThrough }
+        : ui.chat);
       if (next !== saved && ui.chat.length) localStorage.setItem(key, next);
     } catch (e) {
       warning = 'Could not save chat in this browser: ' + e.message;
@@ -433,6 +456,53 @@ window.addEventListener('storage', (event) => {
   if (!st || (event.key !== null && event.key !== chatStorageKey(st))) return;
   ui.chat = [];
   syncChat(st, false);
+  renderChannels();
+  renderThread();
+  renderComposer();
+});
+
+const chatOptions = $('chat-options');
+const chatOptionsToggle = chatOptions.querySelector('summary');
+
+document.addEventListener('pointerdown', (event) => {
+  if (chatOptions.open && !chatOptions.contains(event.target)) chatOptions.open = false;
+});
+
+chatOptions.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && chatOptions.open) {
+    event.preventDefault();
+    chatOptions.open = false;
+    chatOptionsToggle.focus();
+  }
+});
+
+$('clear-chat').addEventListener('click', () => {
+  const st = ui.state;
+  if (!st?.boot_id || !ui.chat.some((m) => channelOf(m) === ui.channel)) return;
+  const channel = ui.channel;
+  chatOptions.open = false;
+  chatOptionsToggle.focus();
+  if (!confirm("Clear this chat's history in this browser? Messages on the device and in other browsers won't be deleted.")) return;
+  const key = chatStorageKey(st);
+  try {
+    const { messages, clearedThrough } = readChat(key);
+    const records = new Map([...ui.chat, ...messages].map((m) => [m.chatKey, m]));
+    // Remember cleared message IDs so future snapshots cannot re-add them.
+    for (const m of records.values()) {
+      if (channelOf(m) !== channel) continue;
+      const cutoff = chatCutoffKey(m);
+      clearedThrough[cutoff] = Math.max(clearedThrough[cutoff] ?? 0, m.id);
+      records.delete(m.chatKey);
+    }
+    const remaining = [...records.values()].filter((m) => !isCleared(m, clearedThrough))
+      .sort((a, b) => a.timestamp - b.timestamp);
+    localStorage.setItem(key, JSON.stringify({ messages: remaining, clearedThrough }));
+    ui.chat = remaining;
+  } catch (e) {
+    alert('Could not clear local chat history: ' + e.message);
+    return;
+  }
+  $('history-status').textContent = '';
   renderChannels();
   renderThread();
   renderComposer();
@@ -534,6 +604,7 @@ function renderThread() {
   }
 
   const msgs = ui.chat.filter((m) => channelOf(m) === ui.channel);
+  $('clear-chat').disabled = !ui.state.boot_id || !msgs.length;
   thread.replaceChildren();
   if (!msgs.length) {
     thread.append(el('li', {
@@ -848,6 +919,7 @@ function renderApi() {
 // ------------------------------------------------------------------ tabs
 
 function showTab(tab) {
+  chatOptions.open = false;
   ui.tab = tab;
   for (const b of document.querySelectorAll('[role="tab"]')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
   for (const p of document.querySelectorAll('.tab-panel')) p.hidden = p.id !== 'tab-' + tab;

@@ -100,8 +100,11 @@ dashboard polls every 1.5 seconds and saves the public and direct messages
 it receives in this browser's local storage. Saved chats survive reloads,
 sign-out, and device restarts, and are shown after sign-in. Direct chats are
 stored as readable text in this browser profile; use a trusted browser
-profile. Clear the site's browser data to remove the saved copy. Messages
-still held by the device can reappear when you sign in again.
+profile. To remove one conversation, open its three-dot menu and choose
+**Clear local chat history**. This only affects this browser; cleared messages
+won't reappear when it polls the device. Clearing all site data in the
+browser also removes the saved history and the record of which messages were
+cleared, so messages the device still holds can reappear after signing in.
 Hover over a four-character signing-key fingerprint to see the full value, or
 activate it to copy the full fingerprint.
 
