@@ -61,18 +61,19 @@
           <div id="conv-sub" class="muted small"></div>
         </div>
       </div>
+      <div id="history-status" class="error small" role="status"></div>
       <ol id="thread" class="thread" aria-live="polite"></ol>
       <form id="composer" class="composer">
         <textarea id="compose" rows="2" placeholder="Write a message" maxlength="2000"></textarea>
-        <div class="composer-mode" role="radiogroup" aria-label="Message format">
-          <label><input type="radio" name="mode" value="text" checked> Text</label>
-          <label><input type="radio" name="mode" value="json"> JSON</label>
-        </div>
         <div class="composer-foot">
+          <div class="composer-mode small" role="radiogroup" aria-label="Message format">
+            <label><input type="radio" name="mode" value="text" checked><span>Text</span></label>
+            <label><input type="radio" name="mode" value="json"><span>JSON</span></label>
+          </div>
           <span id="byte-count" class="muted small"></span>
-          <span id="send-error" class="error small" role="alert"></span>
-          <button id="send" type="submit">Send</button>
+          <button id="send" type="submit" class="small">Send</button>
         </div>
+        <div id="send-error" class="error small" role="alert"></div>
       </form>
     </div>
   </section>

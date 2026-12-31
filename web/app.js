@@ -9,6 +9,7 @@ const SESSION_RENEW_MS = 24 * 60 * 60 * 1000;
 
 const ui = {
   state: null,
+  chat: [],
   version: null,
   tab: 'messages',
   channel: 'public',
@@ -87,8 +88,11 @@ function duration(ms) {
 
 // Device timestamps are milliseconds since boot; map them onto the browser clock.
 function clockAt(atMs) {
-  const date = new Date(Date.now() - (ui.state.now_ms - atMs));
-  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  return formatTime(Date.now() - (ui.state.now_ms - atMs));
+}
+
+function formatTime(timestamp) {
+  return new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
 function signal(rssi, snr) {
@@ -161,9 +165,13 @@ async function checkSession() {
 function showLogin(passwordSet, error) {
   stopPolling();
   ui.state = null;
+  ui.chat = [];
   ui.version = null;
   ui.lastMessageId = null;
   $('device-sub').replaceChildren();
+  $('thread').replaceChildren();
+  $('channel-list').replaceChildren();
+  $('history-status').textContent = '';
   $('log-body').replaceChildren();
   $('copy-status').textContent = '';
   show('login');
@@ -229,7 +237,9 @@ async function poll() {
       }
       ui.sessionCheckedAt = Date.now();
     }
-    const q = ui.version === null ? '' : '?since=' + ui.version;
+    const boot = ui.state?.boot_id;
+    const q = ui.version === null ? '' : '?since=' + ui.version +
+      (boot ? '&boot_id=' + encodeURIComponent(boot) : '');
     const data = await api('GET', '/api/v1/state' + q);
     if (app.hidden) return;
     setOffline(false);
@@ -238,7 +248,9 @@ async function poll() {
       ui.version = data.version;
       const previous = ui.state;
       ui.state = data;
-      notifyNew(previous, data);
+      if (previous?.self.id !== data.self.id) ui.chat = [];
+      syncChat(data);
+      notifyNew(previous?.boot_id === data.boot_id && previous?.self.id === data.self.id ? previous : null, data);
       render();
     } else if (ui.state) {
       ui.state.now_ms = data.now_ms;
@@ -369,8 +381,78 @@ function channelOf(m) {
   return m.direction === 'in' ? m.from : m.to;
 }
 
+function chatStorageKey(st) {
+  return 'lora-gate.chat.v1:' + st.self.id;
+}
+
+function syncChat(st, persist = true) {
+  const status = $('history-status');
+  const records = new Map(st.boot_id ? ui.chat.map((m) => [m.chatKey, m]) : []);
+  const key = chatStorageKey(st);
+  let saved = null;
+  let warning = '';
+  if (st.boot_id) {
+    try {
+      saved = localStorage.getItem(key);
+      if (saved !== null) {
+        const history = JSON.parse(saved);
+        if (!Array.isArray(history) ||
+            history.some((m) => typeof m?.chatKey !== 'string' || !Number.isFinite(m.timestamp))) {
+          throw new Error('Invalid chat history');
+        }
+        for (const m of history) records.set(m.chatKey, m);
+      }
+    } catch (e) {
+      warning = 'Could not load saved chat: ' + e.message;
+    }
+  } else {
+    warning = 'Update the device firmware to save chat history in this browser.';
+  }
+  const bootStartedAt = Date.now() - st.now_ms;
+  for (const m of st.messages) {
+    const chatKey = st.boot_id + ':' + m.id;
+    const stored = records.get(chatKey);
+    if (!persist && stored) continue;
+    const timestamp = stored?.timestamp ?? bootStartedAt + m.at_ms;
+    records.set(chatKey, { ...m, chatKey, timestamp });
+  }
+  ui.chat = [...records.values()].sort((a, b) => a.timestamp - b.timestamp);
+  if (persist && !warning) {
+    try {
+      const next = JSON.stringify(ui.chat);
+      if (next !== saved && ui.chat.length) localStorage.setItem(key, next);
+    } catch (e) {
+      warning = 'Could not save chat in this browser: ' + e.message;
+    }
+  }
+  if (status.textContent !== warning) status.textContent = warning;
+}
+
+window.addEventListener('storage', (event) => {
+  const st = ui.state;
+  if (!st || (event.key !== null && event.key !== chatStorageKey(st))) return;
+  ui.chat = [];
+  syncChat(st, false);
+  renderChannels();
+  renderThread();
+  renderComposer();
+});
+
+function savedChannels() {
+  const channels = new Map();
+  for (const m of ui.chat) {
+    const id = channelOf(m);
+    if (m.channel === 'direct' && !peerById(id)) {
+      channels.set(id, (m.direction === 'in' ? m.from_name : m.to_name) || id.slice(-4));
+    }
+  }
+  return channels;
+}
+
 function renderChannels() {
   const st = ui.state;
+  const archived = savedChannels();
+  if (ui.channel !== 'public' && !peerById(ui.channel) && !archived.has(ui.channel)) ui.channel = 'public';
   const list = $('channel-list');
   list.replaceChildren();
   const item = (key, name, sub, unread, dotClass, tag, peer) => {
@@ -384,11 +466,11 @@ function renderChannels() {
         onclick: () => selectChannel(key),
       },
       el('span', { class: 'dot ' + dotClass }),
-      el('span', { class: 'channel-text' },
+      el('span', { class: 'channel-line' },
         el('span', { class: 'channel-name', text: name }),
-        sub ? el('span', { class: 'muted small', text: sub }) : null),
-      tag,
-      unread ? el('span', { class: 'badge', text: unread }) : null),
+        tag,
+        unread ? el('span', { class: 'badge', text: unread }) : null),
+      sub ? el('span', { class: 'channel-sub muted small', text: sub }) : null),
       peer ? fingerprintButton(peer, 'key-channel-' + key) : null));
   };
   item('public', '# Public', null, st.self.public_unread, 'public', null);
@@ -401,6 +483,7 @@ function renderChannels() {
       : p.verified ? el('span', { class: 'tag good', title: 'Fingerprint verified', text: '✓' }) : null;
     item(p.id, p.name, sub, p.unread, p.active ? 'on' : 'off', tag, p);
   }
+  for (const [id, name] of archived) item(id, name, 'Saved history', 0, 'off', null);
 }
 
 function selectChannel(key) {
@@ -409,7 +492,7 @@ function selectChannel(key) {
   showTab('messages');
   renderChannels();
   renderComposer();
-  $('compose').focus();
+  if (!$('composer').hidden) $('compose').focus();
 }
 
 async function markChannelRead() {
@@ -430,30 +513,32 @@ function summary(payload) {
 }
 
 function renderThread() {
-  const st = ui.state;
   const thread = $('thread');
   const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 40;
-  if (ui.channel !== 'public' && !peerById(ui.channel)) ui.channel = 'public';
   const peer = ui.channel === 'public' ? null : peerById(ui.channel);
 
-  if (!peer) {
+  if (ui.channel === 'public') {
     $('conv-title').textContent = '# Public';
     $('conv-sub').hidden = true;
-  } else {
+  } else if (peer) {
     $('conv-title').replaceChildren(peer.name, ' ', fingerprintButton(peer, 'key-conversation-' + peer.id));
     $('conv-sub').hidden = false;
     $('conv-sub').textContent = 'End-to-end encrypted · ' +
       (peer.verified ? 'fingerprint verified' : 'fingerprint not verified') +
       (peer.name_conflict ? ' · WARNING: another peer uses this name' : '') +
       ' · ' + signal(peer.rssi, peer.snr);
+  } else {
+    $('conv-title').textContent = savedChannels().get(ui.channel);
+    $('conv-sub').hidden = false;
+    $('conv-sub').textContent = 'Saved history · peer unavailable';
   }
 
-  const msgs = st.messages.filter((m) => channelOf(m) === ui.channel);
+  const msgs = ui.chat.filter((m) => channelOf(m) === ui.channel);
   thread.replaceChildren();
   if (!msgs.length) {
     thread.append(el('li', {
       class: 'empty muted',
-      text: (peer ? 'No direct messages yet.' : 'No public messages yet.') + ' History is kept in RAM and cleared on reboot.',
+      text: peer ? 'No direct messages yet.' : 'No public messages yet.',
     }));
   }
   for (const m of msgs) {
@@ -468,13 +553,14 @@ function renderThread() {
     thread.append(el('li', { class: 'msg ' + (out ? 'out' : 'in') + ' state-' + m.state },
       el('div', { class: 'msg-head' },
         el('span', { class: 'msg-who', text: out ? 'You' : peerLabel(m.from, m.from_name) }),
-        p ? fingerprintButton(p, 'key-message-' + m.id) : null,
+        p ? fingerprintButton(p, 'key-message-' + m.chatKey) : null,
         p && p.name_conflict ? el('span', { class: 'tag warn', text: 'dup name' }) : null,
         p && p.verified ? el('span', { class: 'tag good', text: '✓' }) : null,
         el('span', { class: 'muted small msg-meta' },
           el('span', { class: 'msg-status', text: status }),
           ' ',
-          el('span', { class: 'msg-time', text: '· ' + clockAt(m.at_ms) }))),
+          el('span', { class: 'msg-time', text: '· ' + formatTime(m.timestamp),
+            title: new Date(m.timestamp).toLocaleString() }))),
       body));
   }
   if (atBottom || ui.forceScroll) {
@@ -504,11 +590,12 @@ function composerPayload() {
 function renderComposer() {
   const st = ui.state;
   if (!st) return;
+  $('composer').hidden = ui.channel !== 'public' && !peerById(ui.channel);
   const limit = ui.channel === 'public' ? st.self.limits.public : st.self.limits.direct;
   const r = composerPayload();
   const bytes = r.payload === undefined ? 0 : new TextEncoder().encode(JSON.stringify(r.payload)).length;
   const counter = $('byte-count');
-  counter.textContent = bytes + ' / ' + limit + ' bytes';
+  counter.textContent = bytes + '/' + limit + ' bytes';
   counter.classList.toggle('error', bytes > limit);
   const err = $('send-error');
   if (r.error) err.textContent = r.error;

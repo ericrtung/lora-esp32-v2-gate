@@ -5,9 +5,11 @@
 #include <string.h>
 
 #include "auth.h"
+#include "cryptoutil.h"
 #include "esp_heap_caps.h"
 #include "esp_https_server.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "jsonutil.h"
 #include "mbedtls/platform_util.h"
@@ -31,6 +33,7 @@ extern const char openapi_json_start[] asm("_binary_openapi_json_start");
 extern const char openapi_json_end[] asm("_binary_openapi_json_end");
 
 static const char *TAG = "web";
+static char boot_id[17];
 static const tls_identity_t *tls;
 static net_status_fn_t get_net_status;
 
@@ -236,19 +239,24 @@ static void append_system(strbuf_t *sb)
 static esp_err_t get_state(httpd_req_t *req, const char *query)
 {
     char since[12] = "";
+    char client_boot[sizeof(boot_id)];
+    bool same_boot = true;
     if (query) {
         httpd_query_key_value(query, "since", since, sizeof(since));
+        esp_err_t err = httpd_query_key_value(query, "boot_id", client_boot, sizeof(client_boot));
+        same_boot = err == ESP_ERR_NOT_FOUND ||
+                    (err == ESP_OK && strcmp(boot_id, client_boot) == 0);
     }
     strbuf_t sb;
     uint32_t version = mesh_version();
-    if (since[0] && strtoul(since, NULL, 10) == version) {
-        sb_init(&sb, 96);
-        sb_printf(&sb, "{\"version\":%" PRIu32 ",\"changed\":false,\"now_ms\":%" PRId64 "}",
-                  version, esp_timer_get_time() / 1000);
+    if (same_boot && since[0] && strtoul(since, NULL, 10) == version) {
+        sb_init(&sb, 128);
+        sb_printf(&sb, "{\"version\":%" PRIu32 ",\"boot_id\":\"%s\",\"changed\":false,\"now_ms\":%" PRId64 "}",
+                  version, boot_id, esp_timer_get_time() / 1000);
         return send_sb(req, "200 OK", &sb);
     }
     sb_init(&sb, 16384);
-    sb_puts(&sb, "{\"changed\":true,");
+    sb_printf(&sb, "{\"changed\":true,\"boot_id\":\"%s\",", boot_id);
     mesh_export(&sb);
     append_system(&sb);
     sb_puts(&sb, "}");
@@ -550,6 +558,9 @@ static esp_err_t redirect_get(httpd_req_t *req)
 
 esp_err_t web_start(const tls_identity_t *identity, net_status_fn_t net_status)
 {
+    uint8_t boot_random[8];
+    esp_fill_random(boot_random, sizeof(boot_random));
+    crypto_hex(boot_random, sizeof(boot_random), boot_id);
     tls = identity;
     get_net_status = net_status;
 

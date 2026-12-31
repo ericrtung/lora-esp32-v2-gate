@@ -72,8 +72,9 @@ with the `TLS SHA-256` line from `make status`.
 
 - **Messages:** a Public channel plus one direct channel per peer, with unread
   badges and delivery state (queued, sent, delivered, failed). Choose *Text*
-  (sent as `{"text": "..."}`) or *JSON* (any JSON value). The byte counter
-  shows the minified size against the limit: 177 bytes public, 205 bytes direct.
+  (sent as `{"text": "..."}`) or *JSON* (any JSON value) in the row below
+  the message box. The counter next to **Send** shows the minified size
+  against the limit: 177 bytes public, 205 bytes direct.
 - **Peers:** names, IDs, full fingerprints, last heard, signal strength,
   verification and forget. Peer keys are pinned the first time a valid beacon
   is heard. Mark a peer verified only after comparing its fingerprint with that
@@ -86,8 +87,13 @@ with the `TLS SHA-256` line from `make status`.
 - **Notifications:** optional browser notifications and an unread count in the
   tab title.
 
-Message history is kept in RAM (latest 32 messages) and is cleared on reboot.
-The dashboard polls the device every 1.5 seconds.
+The device keeps the latest 32 messages in RAM, cleared on reboot. The
+dashboard polls every 1.5 seconds and saves the public and direct messages
+it receives in this browser's local storage. Saved chats survive reloads,
+sign-out, and device restarts, and are shown after sign-in. Direct chats are
+stored as readable text in this browser profile; use a trusted browser
+profile. Clear the site's browser data to remove the saved copy. Messages
+still held by the device can reappear when you sign in again.
 Hover over a four-character signing-key fingerprint to see the full value, or
 activate it to copy the full fingerprint.
 
