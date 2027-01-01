@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-visual">
 <meta name="description" content="LoRa Gate device dashboard. Automated agents: use the JSON API documented at /api and /api/openapi.json instead of this page.">
 <title>LoRa Gate</title>
 <link rel="stylesheet" href="/app.css">
@@ -12,6 +12,11 @@
 </head>
 <body class="dashboard">
 <header class="topbar">
+  <button id="channels-toggle" type="button" class="mobile-control ghost" aria-label="Channels" aria-haspopup="dialog" aria-controls="channel-drawer" aria-expanded="false">
+    <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+      <path d="M3 6h18M3 12h18M3 18h18"/>
+    </svg>
+  </button>
   <div class="brand">
     <span class="logo" aria-hidden="true">◉</span>
     <div>
@@ -26,6 +31,10 @@
     <button id="notify" type="button" title="Show desktop notifications for new messages">Notifications</button>
     <button id="logout" type="button" class="ghost">Sign out</button>
   </div>
+  <span id="mobile-offline" class="mobile-control mobile-offline" role="status" hidden>Offline</span>
+  <button id="menu-toggle" type="button" class="mobile-control ghost" aria-haspopup="dialog" aria-controls="mobile-menu" aria-expanded="false">
+    Menu <span id="menu-unread-count" class="badge" hidden></span>
+  </button>
 </header>
 <div id="copy-status" class="copy-status small" role="status"></div>
 
@@ -56,7 +65,7 @@
     </aside>
     <div class="conversation card">
       <div class="conversation-head">
-        <div>
+        <div class="conversation-heading">
           <h2 id="conv-title">Public</h2>
           <div id="conv-sub" class="muted small"></div>
         </div>
@@ -136,6 +145,22 @@
     </div>
   </section>
 </main>
+<dialog id="mobile-menu" class="mobile-dialog" aria-labelledby="mobile-menu-title">
+  <div class="mobile-dialog-head">
+    <h2 id="mobile-menu-title">Menu</h2>
+    <button type="button" class="ghost" autofocus>Close</button>
+  </div>
+  <div id="mobile-menu-content" class="mobile-dialog-body">
+    <strong id="menu-device-name">LoRa Gate</strong>
+  </div>
+</dialog>
+<dialog id="channel-drawer" class="mobile-dialog channel-drawer" aria-labelledby="channel-drawer-title">
+  <div class="mobile-dialog-head">
+    <h2 id="channel-drawer-title">Channels</h2>
+    <button type="button" class="ghost" autofocus>Close</button>
+  </div>
+  <div class="mobile-dialog-body"></div>
+</dialog>
 <template id="peer-card">
   <article class="peer card-inner">
     <header><span class="dot"></span><strong class="peer-name"></strong><span class="tags"></span></header>

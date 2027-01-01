@@ -98,6 +98,13 @@ with the `TLS SHA-256` line from `make status`.
 - **Notifications:** optional browser notifications and an unread count in the
   tab title.
 
+On a phone in portrait, open **Menu** to switch tabs or find device actions
+and status. The header still shows unread messages and when the device is
+offline. In **Messages**, tap the three-line icon at the left of the header
+to open **Channels**. Selecting a conversation closes the drawer without
+opening the keyboard. Only the message history scrolls, so the header and
+compose box stay in view.
+
 The device keeps the latest 32 messages in RAM, cleared on reboot. The
 dashboard polls every 1.5 seconds and saves the public and direct messages
 it receives in this browser's local storage. Saved chats survive reloads,

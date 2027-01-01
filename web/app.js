@@ -143,9 +143,11 @@ function peerLabel(id, fallbackName) {
 function show(view) {
   $('login-view').hidden = view !== 'login';
   $('app-view').hidden = view !== 'app';
+  tabs.hidden = view !== 'app';
   $('top-actions').hidden = view !== 'app';
   $('chips').hidden = view !== 'app';
   if (view === 'app') ui.sessionCheckedAt = Date.now();
+  updateChatViewport();
 }
 
 async function checkSession() {
@@ -164,7 +166,9 @@ async function checkSession() {
 
 function showLogin(passwordSet, error) {
   stopPolling();
+  closeMobilePanels();
   ui.state = null;
+  ui.offline = false;
   ui.chat = [];
   ui.version = null;
   ui.lastMessageId = null;
@@ -176,6 +180,8 @@ function showLogin(passwordSet, error) {
   $('log-body').replaceChildren();
   $('copy-status').textContent = '';
   show('login');
+  renderChips();
+  renderTitle();
   $('login-hint').textContent = passwordSet
     ? 'Enter the dashboard password set over USB serial.'
     : 'No dashboard password is set yet. Connect the board over USB and run "make password", then sign in.';
@@ -327,6 +333,7 @@ function render() {
   const st = ui.state;
   if (!st) return;
   $('device-name').textContent = st.self.name;
+  $('menu-device-name').textContent = st.self.name;
   $('device-sub').replaceChildren('key ', fingerprintButton(st.self, 'key-self'), ' · ' + (st.wifi.ip || 'no IP'));
   renderChips();
   renderChannels();
@@ -350,6 +357,7 @@ function renderChips() {
   const st = ui.state;
   const chips = $('chips');
   chips.replaceChildren();
+  $('mobile-offline').hidden = !ui.offline;
   if (ui.offline) chips.append(el('span', { class: 'chip bad', text: 'Device unreachable' }));
   if (!st) return;
   chips.append(el('span', {
@@ -374,6 +382,10 @@ function renderTitle() {
   const badge = $('unread-count');
   badge.hidden = n === 0;
   badge.textContent = n;
+  const menuBadge = $('menu-unread-count');
+  menuBadge.hidden = n === 0;
+  menuBadge.textContent = n > 99 ? '99+' : n;
+  $('menu-toggle').setAttribute('aria-label', n ? 'Menu, ' + n + ' unread' : 'Menu');
   $('peer-count').textContent = ui.state ? ui.state.peers.length : '';
 }
 
@@ -562,7 +574,8 @@ function selectChannel(key) {
   showTab('messages');
   renderChannels();
   renderComposer();
-  if (!$('composer').hidden) $('compose').focus();
+  if (mobilePortrait.matches) $('channels-toggle').focus({ preventScroll: true });
+  else if (!$('composer').hidden) $('compose').focus();
 }
 
 async function markChannelRead() {
@@ -586,19 +599,23 @@ function renderThread() {
   const thread = $('thread');
   const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 40;
   const peer = ui.channel === 'public' ? null : peerById(ui.channel);
+  const name = el('span', { class: 'conversation-name' });
+  const title = $('conv-title');
+  title.replaceChildren(name);
 
   if (ui.channel === 'public') {
-    $('conv-title').textContent = '# Public';
+    name.textContent = '# Public';
     $('conv-sub').hidden = true;
   } else if (peer) {
-    $('conv-title').replaceChildren(peer.name, ' ', fingerprintButton(peer, 'key-conversation-' + peer.id));
+    name.textContent = peer.name;
+    title.append(' ', fingerprintButton(peer, 'key-conversation-' + peer.id));
     $('conv-sub').hidden = false;
     $('conv-sub').textContent = 'End-to-end encrypted · ' +
       (peer.verified ? 'fingerprint verified' : 'fingerprint not verified') +
       (peer.name_conflict ? ' · WARNING: another peer uses this name' : '') +
       ' · ' + signal(peer.rssi, peer.snr);
   } else {
-    $('conv-title').textContent = savedChannels().get(ui.channel);
+    name.textContent = savedChannels().get(ui.channel);
     $('conv-sub').hidden = false;
     $('conv-sub').textContent = 'Saved history · peer unavailable';
   }
@@ -920,9 +937,11 @@ function renderApi() {
 
 function showTab(tab) {
   chatOptions.open = false;
+  closeMobilePanels();
   ui.tab = tab;
   for (const b of document.querySelectorAll('[role="tab"]')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
   for (const p of document.querySelectorAll('.tab-panel')) p.hidden = p.id !== 'tab-' + tab;
+  updateChatViewport();
   if (ui.state) {
     renderTimes();
     if (tab === 'messages') {
@@ -933,6 +952,102 @@ function showTab(tab) {
 }
 
 for (const b of document.querySelectorAll('[role="tab"]')) b.addEventListener('click', () => showTab(b.dataset.tab));
+
+// ------------------------------------------------------------- mobile layout
+
+const mobilePortrait = matchMedia('(max-width: 720px) and (orientation: portrait)');
+const topbar = document.querySelector('.topbar');
+const tabs = document.querySelector('.tabs');
+const deviceSub = $('device-sub');
+const apiDocs = topbar.querySelector('.api-docs');
+const channels = document.querySelector('.channels');
+const mobileMenu = $('mobile-menu');
+const channelDrawer = $('channel-drawer');
+const copyStatus = $('copy-status');
+const mobilePanels = [[mobileMenu, $('menu-toggle')], [channelDrawer, $('channels-toggle')]];
+
+function closeMobilePanels() {
+  for (const [panel] of mobilePanels) if (panel.open) panel.close();
+}
+
+for (const [panel, trigger] of mobilePanels) {
+  trigger.addEventListener('click', () => {
+    if (mobilePanels.some(([other]) => other.open)) return;
+    chatOptions.open = false;
+    trigger.focus({ preventScroll: true });
+    panel.showModal();
+    trigger.setAttribute('aria-expanded', 'true');
+    panel.append(copyStatus);
+  });
+  panel.querySelector('.mobile-dialog-head button').addEventListener('click', () => panel.close());
+  panel.addEventListener('close', () => {
+    if (panel.open) return;
+    trigger.setAttribute('aria-expanded', 'false');
+    if (panel.contains(copyStatus)) topbar.after(copyStatus);
+  });
+  let pressedBackdrop = false;
+  panel.addEventListener('pointerdown', (event) => {
+    const bounds = panel.getBoundingClientRect();
+    pressedBackdrop = event.target === panel && (event.clientX < bounds.left || event.clientX > bounds.right ||
+      event.clientY < bounds.top || event.clientY > bounds.bottom);
+  });
+  panel.addEventListener('click', (event) => {
+    if (pressedBackdrop && event.target === panel) panel.close();
+    pressedBackdrop = false;
+  });
+}
+
+function updateChatViewport() {
+  const viewport = window.visualViewport;
+  const style = document.body.style;
+  const chatOpen = mobilePortrait.matches && ui.tab === 'messages' && !$('app-view').hidden;
+  // The keyboard may shrink and pan only the visual viewport, not the CSS viewport.
+  if (chatOpen && viewport?.scale === 1 && viewport.height < window.innerHeight - 1) {
+    style.setProperty('--chat-height', viewport.height + 'px');
+    style.setProperty('--chat-top', viewport.offsetTop + 'px');
+  } else {
+    style.removeProperty('--chat-height');
+    style.removeProperty('--chat-top');
+  }
+}
+
+function syncMobileLayout() {
+  closeMobilePanels();
+  if (mobilePortrait.matches) {
+    $('mobile-menu-content').append(deviceSub, $('chips'), tabs, apiDocs, $('top-actions'));
+    channelDrawer.querySelector('.mobile-dialog-body').append(channels);
+    tabs.setAttribute('aria-orientation', 'vertical');
+  } else if (mobileMenu.contains(tabs)) {
+    $('device-name').after(deviceSub);
+    topbar.append($('chips'), apiDocs, $('top-actions'));
+    $('app-view').prepend(tabs);
+    $('tab-messages').prepend(channels);
+    tabs.removeAttribute('aria-orientation');
+  }
+  updateChatViewport();
+}
+
+tabs.addEventListener('keydown', (event) => {
+  if (!mobilePortrait.matches || event.target.getAttribute('role') !== 'tab') return;
+  const buttons = Array.from(tabs.querySelectorAll('[role="tab"]'));
+  const index = buttons.indexOf(event.target);
+  let next;
+  switch (event.key) {
+    case 'ArrowDown': next = (index + 1) % buttons.length; break;
+    case 'ArrowUp': next = (index + buttons.length - 1) % buttons.length; break;
+    case 'Home': next = 0; break;
+    case 'End': next = buttons.length - 1; break;
+    default: return;
+  }
+  event.preventDefault();
+  buttons[next].focus();
+});
+
+mobilePortrait.addEventListener('change', syncMobileLayout);
+window.visualViewport?.addEventListener('resize', updateChatViewport);
+window.visualViewport?.addEventListener('scroll', updateChatViewport);
+syncMobileLayout();
+tabs.hidden = true;
 
 renderNotifyButton();
 checkSession();

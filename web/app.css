@@ -2,6 +2,7 @@
   color-scheme: light dark;
   --bg: #f4f6f8;
   --card: #ffffff;
+  --mobile-header: #eef1f4;
   --fg: #1d2430;
   --muted: #687385;
   --line: #dde2e8;
@@ -18,6 +19,7 @@
   :root {
     --bg: #12161c;
     --card: #1b2129;
+    --mobile-header: #151a21;
     --fg: #e4e8ee;
     --muted: #8d98a8;
     --line: #2c3540;
@@ -108,6 +110,7 @@ label { display: block; font-weight: 600; margin: 8px 0; }
 .top-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-left: auto; }
 
 .api-docs { white-space: nowrap; }
+.mobile-control, .mobile-dialog:not([open]) { display: none; }
 .dashboard {
   display: flex;
   flex-direction: column;
@@ -341,4 +344,119 @@ pre.code {
   .conversation { height: 70vh; }
   .msg { max-width: 95%; }
   .top-actions { margin-left: 0; }
+}
+
+@media (max-width: 720px) and (orientation: portrait) {
+  .mobile-control { display: inline-flex; align-items: center; gap: 0.35rem; flex: none; }
+  button.mobile-control, .mobile-dialog button:not(.fingerprint) { min-height: 44px; }
+
+  .topbar {
+    flex-wrap: nowrap;
+    gap: 8px;
+    padding: calc(6px + env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 6px max(8px, env(safe-area-inset-left));
+    background: var(--mobile-header);
+    border-bottom: 0;
+  }
+  #channels-toggle {
+    display: none;
+    justify-content: center;
+    width: 44px;
+    padding: 0;
+    border: 0;
+  }
+  .dashboard:has(#app-view:not([hidden]) #tab-messages:not([hidden])) #channels-toggle { display: inline-flex; }
+  .brand { flex: 1; min-width: 0; gap: 0.4rem; }
+  .brand > div, .device-name { min-width: 0; }
+  .device-name, .conversation-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mobile-offline { color: var(--bad); font-size: 0.8rem; font-weight: 600; }
+
+  .mobile-dialog {
+    position: fixed;
+    inset: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) auto auto;
+    margin: 0;
+    width: min(24rem, calc(100% - 16px));
+    max-height: calc(100% - max(8px, env(safe-area-inset-top)) - max(8px, env(safe-area-inset-bottom)));
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--card);
+    color: var(--fg);
+  }
+  .mobile-dialog[open] { display: flex; flex-direction: column; }
+  .mobile-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+  .mobile-dialog-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--line);
+    flex: none;
+  }
+  .mobile-dialog-head h2 { margin: 0; }
+  .mobile-dialog-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 12px; }
+  #menu-device-name { overflow-wrap: anywhere; }
+  .mobile-dialog .chips, .mobile-dialog .top-actions { margin-block: 8px; }
+  .mobile-dialog .tabs { flex-direction: column; gap: 0; margin: 8px 0; overflow: visible; }
+  .mobile-dialog .tabs button { text-align: left; }
+  .mobile-dialog .api-docs { display: flex; align-items: center; min-height: 44px; }
+  .mobile-dialog .copy-status:not(:empty) { position: static; flex: none; margin: 0 12px 12px; }
+
+  .channel-drawer {
+    inset: 0 auto 0 0;
+    width: min(21rem, calc(100% - 48px));
+    height: 100%;
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+    padding: 0 0 env(safe-area-inset-bottom);
+  }
+  .channel-drawer .mobile-dialog-head {
+    padding-top: calc(8px + env(safe-area-inset-top));
+    padding-left: calc(12px + env(safe-area-inset-left));
+    border-bottom: 0;
+    background: var(--mobile-header);
+  }
+  .channel-drawer .mobile-dialog-head button { border: 0; }
+  .channel-drawer .mobile-dialog-body { padding-left: calc(12px + env(safe-area-inset-left)); }
+  .channel-drawer .channels { max-height: none; overflow: visible; border: 0; padding: 0; }
+  .channel-drawer .channels h2 { display: none; }
+  .channel-drawer .channel-name { white-space: normal; overflow-wrap: anywhere; }
+
+  .dashboard:has(#app-view:not([hidden]) #tab-messages:not([hidden])) {
+    position: fixed;
+    inset: var(--chat-top, 0px) 0 auto;
+    height: 100vh;
+    height: var(--chat-height, 100dvh);
+    min-height: 0;
+    overflow: hidden;
+  }
+  .dashboard #app-view { margin-top: 12px; }
+  .dashboard #app-view:has(#tab-messages:not([hidden])) {
+    flex: 1;
+    min-height: 0;
+    margin: 0;
+  }
+  .messages-layout { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); }
+  .messages-layout > .conversation {
+    height: auto;
+    padding: 6px max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+    border: 0;
+    border-radius: 0;
+  }
+  .conversation-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 2px 6px;
+  }
+  .conversation-heading { display: contents; }
+  #conv-title { display: flex; align-items: baseline; gap: 0.25rem; min-width: 0; }
+  #conv-sub { grid-row: 2; grid-column: 1 / -1; overflow-wrap: anywhere; }
+  .chat-options summary { width: 44px; height: 44px; }
+  .thread { min-height: 0; overscroll-behavior: contain; scrollbar-width: none; }
+  .thread::-webkit-scrollbar { display: none; }
+  .composer { flex: none; }
+  .composer textarea { resize: none; font-size: 16px; }
+  .composer-mode span, #send { min-height: 30px; display: flex; align-items: center; }
 }
